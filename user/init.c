@@ -2852,7 +2852,7 @@ static int life_owner_capacity_check(void) {
 static int life_extra_checks(void) {
     struct life_gate *g=(struct life_gate *)u_mmap(0,4096,3,0x21,-1,0);
     char *stack=(char *)u_mmap(0,16384,3,0x22,-1,0);
-    char *argv[2]; long pid,status,rc;int i;u64 end;
+    char *argv[2]; long pid,status;int i;u64 end;
     if((long)g<0 || (long)stack<0)return 1;
     for(i=0;i<4096;i++)((volatile char *)g)[i]=0;
     for(i=0;i<16384;i+=4096)stack[i]=0;
@@ -2862,8 +2862,9 @@ static int life_extra_checks(void) {
     argv[0]="/bin/hello";argv[1]=0;
     pid=u_fork();
     if(pid==0)u_exit(99);
-    rc=u_execve("/bin/hello",argv,0);
-    if(pid!=-16 || rc!=-16)return 1;
+    /* Fork stays BUSY while another task is live. exec is stop-and-replace
+     * and must not be attempted here: success would replace this probe. */
+    if(pid!=-16)return 1;
     atomic_xchg(&g->release,1);
     if(!life_until(&g->worker_alive,0))return 1;
     end=life_now()+5000000000UL;
@@ -2875,7 +2876,27 @@ static int life_extra_checks(void) {
     pid=u_fork();if(pid<0)return 1;
     if(pid==0){u_execve("/bin/hello",argv,0);u_exit(98);}
     if(u_wait4(pid,&status,0,0)!=pid || ((status>>8)&255)!=42)return 1;
-    puts("[LIFETIME] PASS multithread fork/exec BUSY, failed-image rollback, single-task fork/exec");
+    /* Multithreaded exec: the child stops its worker, then becomes hello.
+     * A missing image must not cancel that worker. */
+    pid=u_fork();if(pid<0)return 1;
+    if(pid==0){
+        struct life_gate *cg=(struct life_gate *)u_mmap(0,4096,3,0x21,-1,0);
+        char *st=(char *)u_mmap(0,16384,3,0x22,-1,0);
+        int j;
+        if((long)cg<0 || (long)st<0)u_exit(94);
+        for(j=0;j<4096;j++)((volatile char *)cg)[j]=0;
+        for(j=0;j<16384;j+=4096)st[j]=0;
+        cg->worker_alive=1;cg->child=-1;
+        if(u_clone(0x10100,st+16384-8,(void *)&life_worker,cg)<0)u_exit(94);
+        if(!life_until(&cg->ready,1))u_exit(94);
+        if(u_execve("/no-such-lifetime-image",argv,0)!=-1)u_exit(97);
+        if(!life_load(&cg->worker_alive))u_exit(97);
+        cg->child=-1;
+        if(u_execve("/bin/hello",argv,0)!=0)u_exit(98);
+        u_exit(98);
+    }
+    if(u_wait4(pid,&status,0,0)!=pid || ((status>>8)&255)!=42)return 1;
+    puts("[LIFETIME] PASS fork BUSY, failed-image rollback, stop-and-replace exec");
     for(i=0;i<64;i++) {
         pid=u_fork();if(pid<0)return 1;
         if(pid==0)u_exit(0);

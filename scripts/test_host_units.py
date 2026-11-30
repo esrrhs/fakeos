@@ -30,6 +30,11 @@ SUITES = [
     'tools/test_pmm_buddy.py',
     'tools/test_proc_job_notice.py',
     'tools/test_user_cstring.py',
+    'tools/test_cow_nx.py',
+    'tools/test_net_virtio_host.py',
+    'tools/test_process_exit_host.py',
+    'tools/test_ext2_replace.py',
+    'tools/test_path_symlink.py',
 ]
 
 

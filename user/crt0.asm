@@ -9,7 +9,7 @@ default rel
 
 global _start
 extern main
-extern u_exit
+extern u_exit_group
 
 section .text
 
@@ -20,7 +20,7 @@ _start:
     lea     rsi, [rsp + 8]          ; argv
     call    main
     mov     rdi, rax                ; main's return value is the exit code
-    call    u_exit
+    call    u_exit_group
 .hang:
     hlt
     jmp     .hang

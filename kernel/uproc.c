@@ -264,11 +264,12 @@ u32 proc_build_image(u64 kbuf, u64 size, u32 argc, const char *argbuf,
 }
 
 /* ---------------------------------------------------------------------------
- * execve(): replace the current process image. pid, ppid, descriptors and
- * cwd stay (they live in the TCB); only the address space and user registers
- * change. On success this returns 0 into the NEW image (the syscall frame's
- * user RIP/RSP are rewritten). Failures return (u64)-1 with the old image
- * intact.
+ * execve(): stop-and-replace the current process image. pid, ppid,
+ * descriptors and cwd stay. Sibling tasks are cancelled only after the new
+ * image has been built; the caller then waits until it is the sole address-
+ * space member. On success this returns 0 into the NEW image (the syscall
+ * frame's user RIP/RSP are rewritten). A failed lookup or a peer that does
+ * not reach a cancellation point leaves the old image intact.
  * ------------------------------------------------------------------------- */
 
 /* Binary-compatible mirror of the 128-byte frame in arch/x86_64/sysentry.asm
@@ -302,6 +303,7 @@ static u32 read_user_u64(u64 as, u64 uva, u64 *out) {
     return 1;
 }
 
+extern u32 sched_exec_quiesce(void);
 static u64 execve_exclusive(u64 path_u, u64 argv_u, u64 envp_u, u64 frame_p) {
     char path[EXEC_PATH_MAX];
     char argbuf[EXEC_MAX_ARGC * EXEC_ARG_SLOT];
@@ -395,6 +397,12 @@ static u64 execve_exclusive(u64 path_u, u64 argv_u, u64 envp_u, u64 frame_p) {
                               &entry, &sp, &new_as)) {
             return (u64)(-1);
         }
+        /* Peers still run the old image until this returns. A timeout
+         * destroys the unmapped new image and clears their cancel flags. */
+        if (!sched_exec_quiesce()) {
+            mem.as_destroy_h(new_as);
+            return (u64)-16;
+        }
         sched_set_cmdline_argv(argc, argbuf);
         if (envc == 0) {
             /* Preserve FAKECC_PKG for kbuild/fakecc when callers pass NULL. */
@@ -420,9 +428,11 @@ static u64 execve_exclusive(u64 path_u, u64 argv_u, u64 envp_u, u64 frame_p) {
 
 extern u32 sched_process_image_begin(void);
 extern void sched_process_image_end(void);
+extern u32 sched_exec_quiesce(void);
+extern u32 sched_exec_begin(void);
 u64 sys_execve(u64 path_u,u64 argv_u,u64 envp_u,u64 frame_p) {
     u64 rc;
-    if(!sched_process_image_begin())return (u64)-16;
+    if(!sched_exec_begin())return (u64)-16;
     rc=execve_exclusive(path_u,argv_u,envp_u,frame_p);
     sched_process_image_end();return rc;
 }

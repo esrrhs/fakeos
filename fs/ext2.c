@@ -1502,6 +1502,38 @@ static u32 dir_add(u32 dir_ino, const char *name, u32 nlen, u32 child, u8 ftype)
     }
 }
 
+/* Point an existing directory name at a different inode. The name itself
+ * stays, so a replace does not have a window where the entry is gone. */
+static u32 dir_retarget(u32 dir_ino, const char *name, u32 nlen,
+                        u32 child, u8 ftype) {
+    u32 size;
+    u32 fblk;
+    if (!nlen || nlen > NAME_MAX || child == 0) return 0;
+    if (!inode_read(dir_ino, ino_raw)) return 0;
+    size = rd32(ino_raw + I_SIZE_LO);
+    for (fblk = 0; fblk * sb.block_size < size; fblk++) {
+        u32 phys = inode_get_block(ino_raw, fblk);
+        u32 pos = 0;
+        if (phys == 0) continue;
+        if (!bread(phys, blk_buf)) return 0;
+        while (pos + 8 <= sb.block_size) {
+            u32 ino = rd32(blk_buf + pos);
+            u16 reclen = rd16(blk_buf + pos + 4);
+            u8 namelen = blk_buf[pos + 6];
+            if (reclen < 8 || (reclen & 3) || pos + reclen > sb.block_size
+                || namelen > (u32)reclen - 8) return 0;
+            if (ino != 0 && name_eq((const char *)(blk_buf + pos + 8),
+                                    namelen, name, nlen)) {
+                wr32(blk_buf + pos, child);
+                blk_buf[pos + 7] = ftype;
+                return bwrite(phys, blk_buf);
+            }
+            pos += reclen;
+        }
+    }
+    return 0;
+}
+
 static u32 dir_remove(u32 dir_ino, const char *name, u32 nlen, u32 *out_ino) {
     if (!nlen || nlen > NAME_MAX) return 0;
     u32 size;
@@ -2267,15 +2299,37 @@ u32 ext2_symlink(const char *target, const char *linkpath) {
         wr32(ino_raw + I_BLOCKS, 0);
     } else {
         u32 phys = alloc_block();
-        if (phys == 0) { jl_commit(); return 0; }
+        if (phys == 0) { free_inode_bit(neu); jl_commit(); return 0; }
         for (k = 0; k < sb.block_size; k++) blk_buf[k] = 0;
         for (k = 0; k < tlen; k++) blk_buf[k] = (u8)target[k];
-        if (!bwrite(phys, blk_buf)) { jl_commit(); return 0; }
+        if (!bwrite(phys, blk_buf)) {
+            free_block_bit(phys);
+            free_inode_bit(neu);
+            jl_commit();
+            return 0;
+        }
         wr32(ino_raw + I_BLOCK, phys);
         wr32(ino_raw + I_BLOCKS, sb.block_size / 512);
     }
-    if (!inode_write(neu, ino_raw)) { jl_commit(); return 0; }
+    if (!inode_write(neu, ino_raw)) {
+        if (tlen >= SYMLINK_FAST_MAX) {
+            u32 phys = rd32(ino_raw + I_BLOCK);
+            if (phys) free_block_bit(phys);
+        }
+        free_inode_bit(neu);
+        jl_commit();
+        return 0;
+    }
     if (!dir_add(parent, last, last_n, neu, EXT2_FT_SYMLINK)) {
+        u32 phys = 0;
+        u32 z;
+        if (tlen >= SYMLINK_FAST_MAX && inode_read(neu, ino_raw)) {
+            phys = rd32(ino_raw + I_BLOCK);
+        }
+        for (z = 0; z < 128; z++) ino_raw[z] = 0;
+        inode_write(neu, ino_raw);
+        if (phys) free_block_bit(phys);
+        free_inode_bit(neu);
         jl_commit();
         return 0;
     }
@@ -2886,6 +2940,7 @@ u32 ext2_rename(const char *oldpath, const char *newpath) {
     u8 ftype;
     u32 dest_exists = 0;
     u32 dest_ino = 0;
+    u8 dest_ft = EXT2_FT_REG;
 
     if (!sb.mounted) return 0;
     orel = persist_rel(oldpath);
@@ -2936,26 +2991,83 @@ u32 ext2_rename(const char *oldpath, const char *newpath) {
         if (is_dir) {
             if ((dmode & EXT2_S_IFMT) != EXT2_S_IFDIR) return 0;
             if (!dir_is_empty(dest_ino)) return 0;
+            dest_ft = (u8)EXT2_FT_DIR;
         } else {
             if ((dmode & EXT2_S_IFMT) == EXT2_S_IFDIR) return 0;
+            if ((dmode & EXT2_S_IFMT) == EXT2_S_IFLNK) dest_ft = (u8)EXT2_FT_SYMLINK;
+            else dest_ft = (u8)EXT2_FT_REG;
         }
     }
 
     jl_begin();
 
+    /* Install the new name before dropping the old one. An existing entry is
+     * retargeted in place so the name never disappears. A later failure puts
+     * that entry back and does not free the replaced inode. */
     if (dest_exists) {
+        if (!dir_retarget(nparent, nlast, nlast_n, old_ino, ftype)) {
+            jl_commit();
+            return 0;
+        }
+    } else if (!dir_add(nparent, nlast, nlast_n, old_ino, ftype)) {
+        jl_commit();
+        return 0;
+    }
+    {
         u32 junk;
-        if (!dir_remove(nparent, nlast, nlast_n, &junk)) { jl_commit(); return 0; }
+        if (!dir_remove(oparent, olast, olast_n, &junk)) {
+            if (dest_exists) {
+                dir_retarget(nparent, nlast, nlast_n, dest_ino, dest_ft);
+            } else {
+                dir_remove(nparent, nlast, nlast_n, &junk);
+            }
+            jl_commit();
+            return 0;
+        }
+    }
+    if (is_dir && oparent != nparent) {
+        u32 dot_ok = dir_set_dotdot(old_ino, nparent);
+        if (dot_ok && inode_read(oparent, ino_raw)) {
+            u16 links = rd16(ino_raw + I_LINKS);
+            if (links > 1) {
+                wr16(ino_raw + I_LINKS, (u16)(links - 1));
+                if (!inode_write(oparent, ino_raw)) dot_ok = 0;
+            }
+        }
+        if (dot_ok && inode_read(nparent, ino_raw)) {
+            wr16(ino_raw + I_LINKS, (u16)(rd16(ino_raw + I_LINKS) + 1));
+            if (!inode_write(nparent, ino_raw)) dot_ok = 0;
+        }
+        if (!dot_ok) {
+            u32 junk;
+            dir_add(oparent, olast, olast_n, old_ino, ftype);
+            if (dest_exists) dir_retarget(nparent, nlast, nlast_n, dest_ino, dest_ft);
+            else dir_remove(nparent, nlast, nlast_n, &junk);
+            jl_commit();
+            return 0;
+        }
+    }
+    if (dest_exists) {
         if (is_dir) {
             u32 phys;
-            if (!inode_read(dest_ino, ino_raw)) { jl_commit(); return 0; }
-            phys = rd32(ino_raw + I_BLOCK);
-            if (phys) free_block_bit(phys);
-            {
-                u32 z;
-                for (z = 0; z < 128; z++) ino_raw[z] = 0;
+            u32 z;
+            if (!inode_read(dest_ino, ino_raw)) {
+                if (oparent != nparent) dir_set_dotdot(old_ino, oparent);
+                dir_add(oparent, olast, olast_n, old_ino, ftype);
+                dir_retarget(nparent, nlast, nlast_n, dest_ino, dest_ft);
+                jl_commit();
+                return 0;
             }
-            if (!inode_write(dest_ino, ino_raw)) { jl_commit(); return 0; }
+            phys = rd32(ino_raw + I_BLOCK);
+            for (z = 0; z < 128; z++) ino_raw[z] = 0;
+            if (!inode_write(dest_ino, ino_raw)) {
+                if (oparent != nparent) dir_set_dotdot(old_ino, oparent);
+                dir_add(oparent, olast, olast_n, old_ino, ftype);
+                dir_retarget(nparent, nlast, nlast_n, dest_ino, dest_ft);
+                jl_commit();
+                return 0;
+            }
+            if (phys) free_block_bit(phys);
             free_inode_bit(dest_ino);
             /* Drop the extra ".." link from nparent that empty dest held. */
             if (inode_read(nparent, ino_raw)) {
@@ -2965,30 +3077,12 @@ u32 ext2_rename(const char *oldpath, const char *newpath) {
                     inode_write(nparent, ino_raw);
                 }
             }
-        } else {
-            if (!inode_drop_link(dest_ino)) { jl_commit(); return 0; }
-        }
-    }
-
-    if (!dir_add(nparent, nlast, nlast_n, old_ino, ftype)) { jl_commit(); return 0; }
-    {
-        u32 junk;
-        if (!dir_remove(oparent, olast, olast_n, &junk)) { jl_commit(); return 0; }
-    }
-
-    if (is_dir && oparent != nparent) {
-        if (!dir_set_dotdot(old_ino, nparent)) { jl_commit(); return 0; }
-        /* Parent link counts: ".." moves from oparent to nparent. */
-        if (inode_read(oparent, ino_raw)) {
-            u16 links = rd16(ino_raw + I_LINKS);
-            if (links > 1) {
-                wr16(ino_raw + I_LINKS, (u16)(links - 1));
-                inode_write(oparent, ino_raw);
-            }
-        }
-        if (inode_read(nparent, ino_raw)) {
-            wr16(ino_raw + I_LINKS, (u16)(rd16(ino_raw + I_LINKS) + 1));
-            inode_write(nparent, ino_raw);
+        } else if (!inode_drop_link(dest_ino)) {
+            u32 junk;
+            dir_add(oparent, olast, olast_n, old_ino, ftype);
+            dir_retarget(nparent, nlast, nlast_n, dest_ino, dest_ft);
+            jl_commit();
+            return 0;
         }
     }
 

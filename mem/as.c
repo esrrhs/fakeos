@@ -111,11 +111,8 @@ struct address_space {
  * that was still COW-shared. */
 static u32 frame_refs[MAX_FRAMES_AS];
 
-/* Frame-refcount mutations are serialised by ref_lock (a leaf spinlock —
- * the handler-free alternative, lock cmpxchg, cannot be used because
- * fakecc's .S assembler SILENTLY DROPS `lock cmpxchg`: the instruction
- * vanished leaving only mov+ret, and a naked-C-bytes variant corrupts the
- * caller's frame through the retained prologue spills). Lock ordering:
+/* Frame-refcount mutations are serialised by ref_lock (a leaf spinlock).
+ * Lock ordering:
  * ref_lock -> pmm_lock; ref_lock must NEVER be held across the shootdown
  * hook (a target CPU faults on ref_lock with IRQs off and would deadlock
  * the sender's ack spin). Read-only decisions outside the lock are safe:
@@ -669,7 +666,11 @@ static void cow_copy_pt(struct address_space *as, u64 va_base,
         spin_unlock(&ref_lock);
         cpu_irq_restore(flags_ref);
         if ((e & PTE_W) && !vma_is_shared_at(as, page_va)) {
-            u64 ro = (e & ~(u64)PTE_W) | ((u64)1 << 63);
+            /* Drop W only. Keep the parent's NX bit: a writable-private
+             * executable page must stay executable while both spaces still
+             * share the frame. Forcing NX here turns a valid WX mapping
+             * into an instruction-fetch fault until the next write. */
+            u64 ro = e & ~(u64)PTE_W;
             src_pt[i] = ro;
             dst_pt[i] = ro;
         } else {

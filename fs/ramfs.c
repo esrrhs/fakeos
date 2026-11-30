@@ -1200,35 +1200,68 @@ u32 fs_rename(const char *oldpath, const char *newpath) {
                 return 0;
             }
             if (inode_is_open(dest)) return 0;
-            /* remove empty dest dir entry */
-            for (slot = 0; slot < inodes[nparent].ndent; slot++) {
-                if (inodes[nparent].dents[slot].ino == dest) break;
+        } else if (inodes[dest].type == INO_DIR) {
+            return 0;
+        }
+    }
+
+    /* Retarget an existing name in place, or add a new one. The replaced
+     * inode stays allocated until the source name is gone. If that removal
+     * fails, the new name is put back and the destination inode is untouched. */
+    if (dest != 0) {
+        for (slot = 0; slot < inodes[nparent].ndent; slot++) {
+            if (inodes[nparent].dents[slot].ino == dest
+                && name_eq(inodes[nparent].dents[slot].name, nlast, nlast_n)
+                && inodes[nparent].dents[slot].name[nlast_n] == 0) {
+                break;
             }
-            if (slot >= inodes[nparent].ndent) return 0;
-            for (k = slot; k + 1 < inodes[nparent].ndent; k++) {
-                inodes[nparent].dents[k] = inodes[nparent].dents[k + 1];
+        }
+        if (slot >= inodes[nparent].ndent) return 0;
+        inodes[nparent].dents[slot].ino = old_ino;
+    } else if (!dir_add(nparent, nlast, nlast_n, old_ino)) {
+        return 0;
+    }
+
+    for (slot = 0; slot < inodes[oparent].ndent; slot++) {
+        if (inodes[oparent].dents[slot].ino == old_ino
+            && name_eq(inodes[oparent].dents[slot].name, olast, olast_n)
+            && inodes[oparent].dents[slot].name[olast_n] == 0) {
+            break;
+        }
+    }
+    if (slot >= inodes[oparent].ndent) {
+        if (dest != 0) {
+            u32 back;
+            for (back = 0; back < inodes[nparent].ndent; back++) {
+                if (name_eq(inodes[nparent].dents[back].name, nlast, nlast_n)
+                    && inodes[nparent].dents[back].name[nlast_n] == 0) {
+                    inodes[nparent].dents[back].ino = dest;
+                    break;
+                }
             }
-            { struct inode *update_ptr = &inodes[nparent]; update_ptr->ndent = update_ptr->ndent - (1); }
+        } else {
+            u32 back = inodes[nparent].ndent;
+            if (back > 0) {
+                struct inode *update_ptr = &inodes[nparent];
+                update_ptr->ndent = back - 1;
+            }
+        }
+        return 0;
+    }
+    for (k = slot; k + 1 < inodes[oparent].ndent; k++) {
+        inodes[oparent].dents[k] = inodes[oparent].dents[k + 1];
+    }
+    { struct inode *update_ptr = &inodes[oparent]; update_ptr->ndent = update_ptr->ndent - (1); }
+
+    if (dest != 0) {
+        if (inodes[dest].type == INO_DIR) {
             inodes[dest].type = INO_FREE;
             inodes[dest].parent = 0;
             inodes[dest].ndent = 0;
         } else {
-            if (inodes[dest].type == INO_DIR) return 0;
-            /* unlink dest file name; drop nlink / free if last and not open */
-            for (slot = 0; slot < inodes[nparent].ndent; slot++) {
-                if (inodes[nparent].dents[slot].ino == dest
-                    && name_eq(inodes[nparent].dents[slot].name, nlast, nlast_n)
-                    && inodes[nparent].dents[slot].name[nlast_n] == 0) {
-                    break;
-                }
-            }
-            if (slot >= inodes[nparent].ndent) return 0;
-            for (k = slot; k + 1 < inodes[nparent].ndent; k++) {
-                inodes[nparent].dents[k] = inodes[nparent].dents[k + 1];
-            }
-            { struct inode *update_ptr = &inodes[nparent]; update_ptr->ndent = update_ptr->ndent - (1); }
             if (inodes[dest].nlink > 0) {
-                { struct inode *update_ptr = &inodes[dest]; update_ptr->nlink = update_ptr->nlink - (1); }
+                struct inode *update_ptr = &inodes[dest];
+                update_ptr->nlink = update_ptr->nlink - (1);
             }
             if (inodes[dest].nlink == 0 && !inode_is_open(dest)) {
                 if (inodes[dest].buf != 0 && !inodes[dest].ro) {
@@ -1244,22 +1277,6 @@ u32 fs_rename(const char *oldpath, const char *newpath) {
             }
         }
     }
-
-    if (!dir_add(nparent, nlast, nlast_n, old_ino)) return 0;
-
-    /* Remove old directory entry. */
-    for (slot = 0; slot < inodes[oparent].ndent; slot++) {
-        if (inodes[oparent].dents[slot].ino == old_ino
-            && name_eq(inodes[oparent].dents[slot].name, olast, olast_n)
-            && inodes[oparent].dents[slot].name[olast_n] == 0) {
-            break;
-        }
-    }
-    if (slot >= inodes[oparent].ndent) return 0;
-    for (k = slot; k + 1 < inodes[oparent].ndent; k++) {
-        inodes[oparent].dents[k] = inodes[oparent].dents[k + 1];
-    }
-    { struct inode *update_ptr = &inodes[oparent]; update_ptr->ndent = update_ptr->ndent - (1); }
     inodes[old_ino].parent = nparent;
     return 1;
 }

@@ -1895,6 +1895,103 @@ void sched_process_image_end(void) {
     if(p)p->image_busy=0;
     runlock_unlock();cpu_irq_restore(flags);
 }
+static u32 wake_task_to_rq_locked(u32 i);
+static void kick_idle_cpus(u32 kick_mask);
+void sched_yield(void);
+u64 sched_monotonic_ns(void);
+/* exec may run with sibling tasks. Admission still refuses an overlapping
+ * image change or a process that is already exiting, then holds image_busy
+ * so no new task can attach. Peers are stopped only after the new image
+ * exists; a failed lookup never cancels them. */
+u32 sched_exec_begin(void) {
+    u64 flags=cpu_irq_save();u32 ok=0;struct process_owner *p;
+    u32 seen=0,live=0,res=0,busy=0,exit=0;
+    u32 pid=threads[sched_cur()].pid;
+    runlock_lock();p=process_find(pid);
+    if(p) {seen=1;live=p->live;res=p->resident;busy=p->image_busy;exit=p->exiting;}
+    if(seen && live>=1 && res>=1 && !exit && !busy) {p->image_busy=1;ok=1;}
+    runlock_unlock();cpu_irq_restore(flags);
+    if(!ok) {
+        kprintf("[PROCESS] exec refused: owner present=%u live=%u resident=%u busy=%u exiting=%u pid=%u\n",
+                (u64)seen,(u64)live,(u64)res,(u64)busy,(u64)exit,(u64)pid);
+    }
+    return ok;
+}
+/* Mark every other live task of this process cancelled and wake it. */
+static void exec_cancel_peers(void) {
+    u64 flags=cpu_irq_save();
+    u32 self=sched_cur();
+    u32 pid=threads[self].pid;
+    u32 i;
+    u32 kick_mask=0;
+    runlock_lock();
+    for(i=0;i<MAX_THREADS;i++) {
+        struct tcb *t=&threads[i];
+        if(i==self || !t->is_user || t->pid!=pid) continue;
+        if(t->state==TCB_FREE || t->state==TCB_DEAD || t->state==TCB_RETIRED) continue;
+        t->task_cancelled=1;
+        if(t->state==TCB_SLEEPING || t->state==TCB_STOPPED) {
+            t->wait_chan=0;
+            t->deadline_ns=0;
+            t->deadline_ticks=0;
+            t->timed_out=0;
+            kick_mask=kick_mask | wake_task_to_rq_locked(i);
+        } else if(t->on_cpu!=SCHED_CPU_NONE && t->on_cpu!=sched_cpu_index()) {
+            u32 apic=smp_cpu_apic_id(t->on_cpu);
+            if(apic!=0xFFFFFFFFu) {
+                lapic_send_ipi(apic, (u32)SCHED_IPI_VECTOR);
+                sched_ipi_resched=sched_ipi_resched+1;
+            }
+        }
+    }
+    runlock_unlock();cpu_irq_restore(flags);
+    if(kick_mask) kick_idle_cpus(kick_mask);
+}
+static void exec_clear_peer_cancel(void) {
+    u64 flags=cpu_irq_save();
+    u32 self=sched_cur();
+    u32 pid=threads[self].pid;
+    u32 i;
+    runlock_lock();
+    for(i=0;i<MAX_THREADS;i++) {
+        struct tcb *t=&threads[i];
+        if(i==self || !t->is_user || t->pid!=pid) continue;
+        if(t->state==TCB_FREE || t->state==TCB_DEAD || t->state==TCB_RETIRED) continue;
+        t->task_cancelled=0;
+    }
+    runlock_unlock();cpu_irq_restore(flags);
+}
+static u32 exec_sole_caller(void) {
+    u64 flags=cpu_irq_save();
+    u32 sole=0;
+    struct process_owner *p=0;
+    runlock_lock();
+    p=process_find(threads[sched_cur()].pid);
+    if(p && p->live==1 && p->resident==1) sole=1;
+    runlock_unlock();cpu_irq_restore(flags);
+    return sole;
+}
+/* Stop-and-replace barrier: cancel siblings and wait until this task is the
+ * only AS member and the only resident context. A peer stuck outside a
+ * cancellation point keeps the old image; its cancel flag is cleared. */
+u32 sched_exec_quiesce(void) {
+    u32 spins=0;
+    u64 start=sched_monotonic_ns();
+    if(exec_sole_caller()) return 1;
+    exec_cancel_peers();
+    while(!exec_sole_caller()) {
+        u64 now;
+        spins=spins+1;
+        now=sched_monotonic_ns();
+        if(spins>200000u || (now>start && now-start>5000000000ULL)) {
+            exec_clear_peer_cancel();
+            kprintf("[PROCESS] exec stop timed out pid=%u\n",(u64)threads[sched_cur()].pid);
+            return 0;
+        }
+        sched_yield();
+    }
+    return 1;
+}
 u32 sched_process_parent(u32 pid) {
     u64 flags=cpu_irq_save();u32 parent=0;struct process_owner *p;
     runlock_lock();p=process_find(pid);if(p)parent=p->ppid;
@@ -4002,8 +4099,8 @@ u64 sched_current_as_h(void) {
     return threads[sched_cur()].as_h;
 }
 
-/* execve() swaps the address space of the running thread in place. CR3 is
- * switched by the caller; subsequent context switches use the new handle. */
+/* execve() installs the replacement address space after siblings have left.
+ * CR3 is switched by the caller; later context switches use the new handle. */
 void sched_replace_as(u64 new_as_h) {
     u64 flags = cpu_irq_save();
     runlock_lock();

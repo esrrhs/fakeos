@@ -477,6 +477,16 @@ u_exit:
     hlt
     jmp     .hang
 
+; void u_exit_group(long code) - process status, cancels peers
+align 16
+global u_exit_group
+u_exit_group:
+    mov     eax, 231
+    syscall
+.hang_group:
+    hlt
+    jmp     .hang_group
+
 ; ---- userland atomics (for pthread_mutex on futex) -----------------------
 ; unsigned int atomic_xchg(volatile unsigned int *p [RDI], unsigned int v [ESI])
 ; returns previous *p

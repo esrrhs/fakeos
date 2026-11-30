@@ -43,7 +43,7 @@ def main():
    assert len(found)==2, f'SMP{cpu}: probe incomplete'
    rows.append({'cpus':cpu,'observed_modes':found,'desired_pass':'[LIFETIME] PASS process/task semantics' in out})
    (e/'results.json').write_text(json.dumps(rows,indent=2)+'\n')
-   if not a.observe: assert '[PROCESS] owner table full: admission rolled back' in out and re.search(r'\[LIFETIME\] PASS owner capacity=\d+ admission rollback, pipe refs/EOF and process reuse',out) and '[LIFETIME] PASS bounded task allocation failure/rollback/reuse and concurrent process teardown' in out and '[LIFETIME] PASS 64 unique process completions and slot/AS reuse' in out and '[LIFETIME] PASS multithread fork/exec BUSY' in out and rows[-1]['desired_pass'] and '__LIFE_RC=0' in out, f'SMP{cpu}: process lifetime regression'
+   if not a.observe: assert '[PROCESS] owner table full: admission rolled back' in out and re.search(r'\[LIFETIME\] PASS owner capacity=\d+ admission rollback, pipe refs/EOF and process reuse',out) and '[LIFETIME] PASS bounded task allocation failure/rollback/reuse and concurrent process teardown' in out and '[LIFETIME] PASS 64 unique process completions and slot/AS reuse' in out and '[LIFETIME] PASS fork BUSY, failed-image rollback, stop-and-replace exec' in out and rows[-1]['desired_pass'] and '__LIFE_RC=0' in out, f'SMP{cpu}: process lifetime regression'
    if not a.observe:
     assert '[FAIL]' not in out
     for mode,pid,got,code,early,done in found:

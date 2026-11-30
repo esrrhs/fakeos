@@ -2,7 +2,7 @@
     .text
     .globl _start
     .extern main
-    .extern u_exit
+    .extern u_exit_group
 
     .align 16
 _start:
@@ -11,7 +11,7 @@ _start:
     lea 8(%rsp), %rsi
     call main
     mov %rax, %rdi
-    call u_exit
+    call u_exit_group
 .hang:
     hlt
     jmp .hang

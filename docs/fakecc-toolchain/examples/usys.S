@@ -15,6 +15,7 @@
     USYSC1 u_open, 2
     USYSC1 u_close, 3
     USYSC1 u_exit, 60
+    USYSC1 u_exit_group, 231
 
     .globl u_mmap
     .align 16

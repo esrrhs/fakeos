@@ -446,25 +446,28 @@ This is a10ms interrupt-driven **boot-relative** clock: REALTIME still has no
 RTC/calendar epoch, and long boot-CPU IRQ exclusion/host-delayed interrupts can
 stall it. No TSC catch-up, suspend, CPU-hotplug or high-resolution timer claim.
 Timed futex waits and alarm/setitimer are not implemented by this correction.
-An experimental writable/executable mmap restorer exposed an existing COW
-clone path setting NX on writable private pages after fork; that separate
-executable-mapping limitation is not silently claimed fixed by timer tests.
+An experimental writable/executable mmap restorer exposed the COW clone path
+setting NX on writable private pages after fork. `cow_copy_pt` now drops only
+`PTE_W` and keeps the parent's NX bit, so a writable-private executable page
+stays executable while the frame is still shared. Timer tests still do not
+cover that mapping.
 
 ## Next concrete gaps
 
-1. Cross-mount symlink dereference remains broken; atomic replacement/metadata
-   and rollback remain incomplete. Move acceptance is not a full VFS or backup
-   certification. Correct global resolution must preserve no-follow/create rules.
-2. Core networking: verify real VirtIO NIC DHCP/ARP/UDP/TCP against isolated
-   local host fixtures, including byte integrity under receive backpressure,
-   lifecycle/errors and retransmission. Existing loopback/code presence is
-   not an end-to-end transport certification; IPv6/TLS are not provided.
+1. Cross-mount lookup walks the namespace before choosing ramfs or ext2, and
+   rename retargets an existing name in place, rolling the directory entry
+   back if the source name cannot be removed. Symlink creation frees a new
+   inode and its block when the directory insert fails. This is still not a
+   full VFS or backup certification, and it has not been booted.
+2. Core networking: the host fixture now verifies VirtIO DHCP/ARP/UDP/TCP
+   byte integrity under receive backpressure, lifecycle/errors and
+   retransmission. A real QEMU NIC certification and IPv6/TLS are not
+   provided.
 3. Graphical desktop is not implemented: VGA80x25/PS2 keyboard and the QEMU
    display window are a text console, not a pixel framebuffer, mouse/event
    layer, window system or GUI applications.
 
-REALTIME still lacks an RTC epoch, timed futex waits are not wired, and
-writable-private executable mappings incorrectly gain NX during COW fork.
+REALTIME still lacks an RTC epoch, and timed futex waits are not wired.
 Script argv/shebang also remain unsupported (only source/. is tested; exec
 has eight argv slots and127-byte arguments), but adding utilities/scripts is
 not the current priority over filesystem, network and desktop fundamentals.
