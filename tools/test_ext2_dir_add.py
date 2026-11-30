@@ -19,6 +19,7 @@ static void wr32(u8*p,u32 n){wr16(p,(u16)n);wr16(p+2,(u16)(n>>16));}
 static int inode_read(u32 n,u8*p){u32 i;reads++;for(i=0;i<128;i++)p[i]=inode[i];return 1;}
 static int inode_write(u32 n,u8*p){u32 i;for(i=0;i<128;i++)inode[i]=p[i];return 1;}
 static u32 inode_map(u8*p,u32 f,int create){if(f>=4)return 0;if(f>=2)allocations++;return f+1;}
+static u32 inode_get_block(u8*p,u32 f){(void)p;if(f>=4)return 0;return f+1;}
 static int bread(u32 n,u8*p){u32 i;for(i=0;i<1024;i++)p[i]=disk[n-1][i];return 1;}
 static int bwrite(u32 n,u8*p){u32 i;for(i=0;i<1024;i++)disk[n-1][i]=p[i];return 1;}
 '''
@@ -58,7 +59,7 @@ int main(void) {
 def main():
     text=(ROOT/'fs/ext2.c').read_text()
     start=text.index('static u32 dir_add(')
-    end=text.index('\nstatic u32 dir_remove(',start)
+    end=text.index('\n/* Point an existing directory name',start)
     with tempfile.TemporaryDirectory(prefix='fakeos-ext2-unit-') as temp:
         source=Path(temp)/'test.c';binary=Path(temp)/'test'
         source.write_text(PRE+text[start:end]+POST)
