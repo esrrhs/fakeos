@@ -7,8 +7,13 @@ typedef types.uint32_t u32;
 typedef types.uint64_t u64;
 
 extern u64 pmm_alloc_page(void);
+extern u64 pmm_alloc_pages(u32 order);
+extern u64 pmm_alloc_page_node(u32 node);
 extern void pmm_free_page(u64 paddr);
 extern void pmm_free_pages(u64 paddr, u32 order);
+extern u64 pmm_free_pages_count(void);
+extern void *kmalloc(u64 size);
+extern void kfree(void *ptr);
 extern u64 vmm_kernel_root(void);
 extern void cr3_write(u64 value);
 extern u64 cr3_read(void);
@@ -42,16 +47,32 @@ enum {
     PTE_P      = 1,
     PTE_W      = 2,
     PTE_U      = 4,
+    PTE_A      = 0x20,           /* Accessed (clock reclaim second-chance) */
     PTE_D      = 0x40,           /* Dirty */
+    PTE_PS     = 0x80,           /* 2 MiB huge leaf at PD level */
+    PTE_SWAP   = 0x200,          /* Swapped-out non-present anonymous leaf */
     PTE_NX     = 1u << 31,
     PT_ENTRIES = 512,
     MAX_VMA    = 64,
-    MAX_FRAMES_AS = 1048576,     /* 4 GiB / 4 KiB, matches the PMM ceiling */
+    MAX_VMA_CAP = 4096,
+    HUGE_ORDER = 9,
+    HUGE_PAGES = 512,
+    MAX_FRAMES_AS  = 1048576,    /* Static first 4 GiB */
+    SECTION_SHIFT  = 16,
+    SECTION_FRAMES = 65536,
+    BASE_SECTIONS  = 16,
+    MAX_SECTIONS   = 256,        /* 64 GiB sparse ceiling */
+    SEC_REF_ORDER  = 6,
 
     VMA_FREE   = 0,
     VMA_ANON   = 1,
     VMA_FILE   = 2,
     VMA_PHYS   = 3,                /* device/driver frames at a fixed phys  */
+
+    VMA_F_HUGE  = 1,
+    VMA_F_GUARD = 2,
+    VMA_F_STACK = 4,
+    VMA_F_HEAP  = 8,
 
     FS_KIND_RAMFS = 0,
     FS_KIND_EXT2  = 1,
@@ -59,8 +80,17 @@ enum {
     PROT_NONE  = 0,
     PROT_READ  = 1,
     PROT_WRITE = 2,
-    PROT_EXEC  = 4
+    PROT_EXEC  = 4,
+    PROT_WX_ALLOW = 0x100,
+
+    MAX_SWAP_SLOTS = 4096,
+    MAX_CLOCK_RING = 4096,
+    MAX_MEMCG      = 32,
+    MAX_ACTIVE_AS  = 128
 };
+
+/* Duplicated for test_cow_nx.py head extraction (starts at `enum {` above). */
+static const u64 HHDM_BASE_EARLY = 0xFFFF800000000000ULL;
 
 /* Store PROT_NONE as 0; any other prot keeps the historical "| PROT_READ"
  * so write-only requests stay readable the way existing callers expect. */
@@ -76,10 +106,16 @@ static u32 normalize_vma_prot(u32 prot) {
  * above the heap, the 8 MiB demand stack lives at the 2 GiB ceiling, and
  * MAP_FIXED callers (ASAN shadow) reserve their own ranges above; none of
  * the fixed ranges overlap. */
+static const u64 USER_MIN_VA   = 0x0000000000010000ULL; /* 64 KiB null guard */
+static const u64 HUGE_PAGE_SIZE = 0x0000000000200000ULL;
 static const u64 HEAP_BASE = 0x02000000ULL;
-static const u64 HEAP_SIZE = 0x04000000ULL;        /* 64 MiB reserved: in-OS fakecc (ext2.c needs ~19MiB+) */
+static const u64 HEAP_SIZE = 0x04000000ULL;        /* Initial 64 MiB heap VMA */
+static const u64 HEAP_MAX_SIZE = 0x40000000ULL;    /* Dynamic brk cap: 1 GiB  */
 static const u64 MMAP_BASE = 0x10000000ULL;        /* 256 MiB */
-static const u64 MMAP_LIMIT = 0x40000000ULL;       /* 1 GiB ceiling */
+static const u64 MMAP_LIMIT = 0x0000700000000000ULL; /* Wide mmap arena */
+static const u64 ASLR_MMAP_SLIDE = 0x00000020000000ULL; /* 32 MiB max mmap slide */
+static const u64 ASLR_STACK_SLIDE = 0x00100000ULL;      /* 1 MiB stack slide */
+static const u64 ASLR_PIE_BASE = 0x0000000100000000ULL;
 
 struct vma {
     u64 start;
@@ -89,18 +125,42 @@ struct vma {
     u32 shared;                /* MAP_SHARED: keep W across fork */
     u32 fs_kind;               /* FS_KIND_* when kind == VMA_FILE */
     u32 ino;                   /* backing inode */
-    u64 file_off;              /* file offset of vma->start; VMA_PHYS reuses
-                                * this field as the mapping's physical base  */
+    u64 file_off;              /* low 56 bits offset/phys; high 8: VMA_F_* */
 };
+
+static const u64 VMA_FOFF_MASK = 0x00FFFFFFFFFFFFFFULL;
+
+static u32 vma_flags(struct vma *v) {
+    return (u32)(v->file_off >> 56);
+}
+
+static u64 vma_foff(struct vma *v) {
+    return v->file_off & VMA_FOFF_MASK;
+}
+
+static void vma_set_foff(struct vma *v, u64 off, u32 flags) {
+    v->file_off = (off & VMA_FOFF_MASK) | (((u64)(flags & 0xFFu)) << 56);
+}
 
 struct address_space {
     u64 pml4;
     struct vma vmas[MAX_VMA];
+    u64 vma_extra;             /* kmalloc'd extension past inline vmas[]   */
     u32 nvma;
+    u32 vma_cap;               /* 0 or MAX_VMA when inline-only              */
     u64 brk_base;              /* 0 until the first brk reserves the heap VMA */
     u64 brk_cur;
+    u64 brk_vma_end;           /* Current end of expandable heap VMA       */
     u64 mmap_next;             /* next free hint in the anonymous mmap zone  */
+    u64 mmap_base;             /* ASLR-adjusted mmap hint base             */
+    u64 stack_top;             /* ASLR-adjusted user stack high water mark */
+    u64 rss_pages;
+    u64 swap_pages;
     u32 refs;                  /* CLONE_VM sharers; destroy at last release   */
+    u32 memcg_id;
+    u32 numa_node;             /* 0xFFFFFFFF => use current CPU node         */
+    u32 aslr_cookie;
+    u32 wx_exempt;
 };
 
 /* Per-frame share count for COW. 1 = single owner (plain writable page),
@@ -110,6 +170,108 @@ struct address_space {
  * non-atomic u16 counters lost updates under SMP and could free a frame
  * that was still COW-shared. */
 static u32 frame_refs[MAX_FRAMES_AS];
+static u32 *sec_frame_refs[MAX_SECTIONS];
+
+static void refs_bind_base_sections(void) {
+    u32 s;
+    if (sec_frame_refs[0] != 0) {
+        return;
+    }
+    for (s = 0; s < BASE_SECTIONS; s++) {
+        sec_frame_refs[s] = &frame_refs[s * SECTION_FRAMES];
+    }
+}
+
+static int refs_ensure_sec(u32 sec) {
+    u64 pa;
+    u32 *tbl;
+    u32 i;
+    refs_bind_base_sections();
+    if (sec < BASE_SECTIONS) {
+        return 1;
+    }
+    if (sec >= MAX_SECTIONS) {
+        return 0;
+    }
+    if (sec_frame_refs[sec] != 0) {
+        return 1;
+    }
+    pa = pmm_alloc_pages(SEC_REF_ORDER);
+    if (pa == 0) {
+        return 0;
+    }
+    tbl = (u32 *)(HHDM_BASE_EARLY + pa);
+    for (i = 0; i < SECTION_FRAMES; i++) {
+        tbl[i] = 0;
+    }
+    sec_frame_refs[sec] = tbl;
+    return 1;
+}
+
+static volatile u32 *ref_ptr(u32 pfn) {
+    u32 sec;
+    refs_bind_base_sections();
+    if (pfn >= (BASE_SECTIONS * SECTION_FRAMES)) {
+        sec = pfn >> SECTION_SHIFT;
+        if (!refs_ensure_sec(sec)) {
+            return 0;
+        }
+        return &sec_frame_refs[sec][pfn & (SECTION_FRAMES - 1)];
+    }
+    if (pfn >= MAX_FRAMES_AS) {
+        return 0;
+    }
+    return &frame_refs[pfn];
+}
+
+static struct vma *vma_at(struct address_space *as, u32 i) {
+    if (i < MAX_VMA) {
+        return &as->vmas[i];
+    }
+    if (as->vma_extra == 0 || as->vma_cap <= i) {
+        return 0;
+    }
+    return &((struct vma *)as->vma_extra)[i - MAX_VMA];
+}
+
+static u32 as_vma_cap(struct address_space *as) {
+    return as->vma_cap != 0 ? as->vma_cap : MAX_VMA;
+}
+
+static int vma_ensure_cap(struct address_space *as, u32 need) {
+    u32 cap;
+    if (need <= MAX_VMA) {
+        return 1;
+    }
+    cap = as_vma_cap(as);
+    if (need <= cap) {
+        return 1;
+    }
+    if (as->vma_extra == 0) {
+        u64 n = (u64)(MAX_VMA_CAP - MAX_VMA) * 48;
+        as->vma_extra = (u64)kmalloc(n);
+        if (as->vma_extra == 0) {
+            return 0;
+        }
+        as->vma_cap = MAX_VMA_CAP;
+    }
+    return need <= MAX_VMA_CAP ? 1 : 0;
+}
+
+static u32 as_aslr_en = 1;
+static u32 as_wx_strict_en = 1;
+static u64 as_reclaimed_pages;
+static u64 as_oom_kills;
+
+static u32 strict_wx_reject(u32 prot, u32 exempt) {
+    if (exempt != 0 || as_wx_strict_en == 0) {
+        return 0;
+    }
+    if ((prot & PROT_WRITE) && (prot & PROT_EXEC)) {
+        return 1;
+    }
+    return 0;
+}
 
 /* Frame-refcount mutations are serialised by ref_lock (a leaf spinlock).
  * Lock ordering:
@@ -139,6 +301,208 @@ static u32 ref_sub_ge1_locked(volatile u32 *p) {
         *p = old - 1;
     }
     return old;
+}
+
+/* Slab object size for struct address_space (manual sum for fakecc). */
+static const u64 AS_KMALLOC_BYTES =
+    8 + (u64)MAX_VMA * 48 + 8 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 4 + 4 + 4 + 4 + 4;
+
+/* Swap slot pool: each slot owns one 4 KiB frame holding swapped page data. */
+static u64 swap_frames[MAX_SWAP_SLOTS];
+static u32 swap_refs[MAX_SWAP_SLOTS];
+static volatile u32 swap_lock;
+
+/* Clock reclaim ring of (as handle, user VA) resident anonymous pages. */
+static u64 clock_as[MAX_CLOCK_RING];
+static u64 clock_va[MAX_CLOCK_RING];
+static u32 clock_len;
+static u32 clock_hand;
+
+/* Per-memory-cgroup accounting (pages). */
+static u64 memcg_limit[MAX_MEMCG];
+static u64 memcg_usage[MAX_MEMCG];
+static u64 memcg_peak[MAX_MEMCG];
+static u64 memcg_failcnt[MAX_MEMCG];
+
+/* Active address-space registry for global reclaim scans. */
+static u32 active_as_count;
+
+u32 (*as_oom_kill_hook)(u32 victim_pid) = 0;
+
+static u32 as_mix32(u32 x) {
+    x = x ^ (x >> 16);
+    x = x * 0x7FEB352Du;
+    x = x ^ (x >> 15);
+    x = x * 0x846CA68Bu;
+    x = x ^ (x >> 16);
+    return x;
+}
+
+static u32 swap_slot_count;
+static u32 swap_inited;
+
+static void as_swap_init_once(void) {
+    u32 i;
+    if (swap_inited) {
+        return;
+    }
+    swap_inited = 1;
+    for (i = 0; i < MAX_SWAP_SLOTS; i++) {
+        swap_frames[i] = pmm_alloc_page();
+        swap_refs[i] = 0;
+        if (swap_frames[i] != 0) {
+            swap_slot_count = swap_slot_count + 1;
+        }
+    }
+}
+
+static u32 swap_alloc_slot(void) {
+    u32 i;
+    u64 flags;
+    as_swap_init_once();
+    flags = cpu_irq_save();
+    spin_lock(&swap_lock);
+    for (i = 0; i < MAX_SWAP_SLOTS; i++) {
+        if (swap_frames[i] != 0 && swap_refs[i] == 0) {
+            swap_refs[i] = 1;
+            spin_unlock(&swap_lock);
+            cpu_irq_restore(flags);
+            return i;
+        }
+    }
+    spin_unlock(&swap_lock);
+    cpu_irq_restore(flags);
+    return 0xFFFFFFFFu;
+}
+
+static void swap_free_slot(u32 slot) {
+    u64 flags;
+    if (slot >= MAX_SWAP_SLOTS) {
+        return;
+    }
+    flags = cpu_irq_save();
+    spin_lock(&swap_lock);
+    if (swap_refs[slot] > 0) {
+        swap_refs[slot] = swap_refs[slot] - 1;
+    }
+    spin_unlock(&swap_lock);
+    cpu_irq_restore(flags);
+}
+
+static u32 as_clock_reclaim(u32 budget);
+
+/* Returns 1 on success, 0 if `pages` would exceed memcg limit. */
+static int memcg_try_charge(u32 id, u64 pages) {
+    if (id >= MAX_MEMCG) {
+        return 1;
+    }
+    if (memcg_limit[id] != 0 && memcg_usage[id] + pages > memcg_limit[id]) {
+        memcg_failcnt[id] = memcg_failcnt[id] + 1;
+        return 0;
+    }
+    memcg_usage[id] = memcg_usage[id] + pages;
+    if (memcg_usage[id] > memcg_peak[id]) {
+        memcg_peak[id] = memcg_usage[id];
+    }
+    return 1;
+}
+
+static void memcg_charge(u32 id, u64 pages) {
+    (void)memcg_try_charge(id, pages);
+}
+
+static void memcg_uncharge(u32 id, u64 pages) {
+    if (id >= MAX_MEMCG) {
+        return;
+    }
+    if (memcg_usage[id] >= pages) {
+        memcg_usage[id] = memcg_usage[id] - pages;
+    } else {
+        memcg_usage[id] = 0;
+    }
+}
+
+static int memcg_over_limit(u32 id) {
+    if (id >= MAX_MEMCG || memcg_limit[id] == 0) {
+        return 0;
+    }
+    return memcg_usage[id] > memcg_limit[id] ? 1 : 0;
+}
+
+/* Attempt memcg charge; on limit, try clock reclaim then retry once. */
+static int memcg_try_charge_reclaim(struct address_space *as, u64 pages) {
+    u32 id;
+    if (as == 0) {
+        return 1;
+    }
+    id = as->memcg_id;
+    if (memcg_try_charge(id, pages)) {
+        return 1;
+    }
+    (void)as_clock_reclaim(32);
+    return memcg_try_charge(id, pages);
+}
+
+static void clock_touch(u64 as_h, u64 va) {
+    u32 i;
+    va = va & ~0xFFFULL;
+    for (i = 0; i < clock_len; i++) {
+        if (clock_as[i] == as_h && clock_va[i] == va) {
+            return;
+        }
+    }
+    if (clock_len < MAX_CLOCK_RING) {
+        i = clock_len;
+        clock_len = clock_len + 1;
+        clock_as[i] = as_h;
+        clock_va[i] = va;
+    } else {
+        i = clock_hand;
+        clock_hand = (clock_hand + 1) % MAX_CLOCK_RING;
+        clock_as[i] = as_h;
+        clock_va[i] = va;
+    }
+}
+
+static void clock_remove_va(u64 as_h, u64 va) {
+    u32 i;
+    va = va & ~0xFFFULL;
+    for (i = 0; i < clock_len; i++) {
+        if (clock_as[i] == as_h && clock_va[i] == va) {
+            clock_as[i] = 0;
+            clock_va[i] = 0;
+        }
+    }
+}
+
+static u64 active_as_list[MAX_ACTIVE_AS];
+
+static void active_as_register(u64 handle) {
+    u32 i;
+    if (handle == 0 || active_as_count >= MAX_ACTIVE_AS) {
+        return;
+    }
+    for (i = 0; i < active_as_count; i++) {
+        if (active_as_list[i] == handle) {
+            return;
+        }
+    }
+    active_as_list[active_as_count] = handle;
+    active_as_count = active_as_count + 1;
+}
+
+static void active_as_unregister(u64 handle) {
+    u32 i;
+    u32 j;
+    for (i = 0; i < active_as_count; i++) {
+        if (active_as_list[i] == handle) {
+            for (j = i + 1; j < active_as_count; j++) {
+                active_as_list[j - 1] = active_as_list[j];
+            }
+            active_as_count = active_as_count - 1;
+            return;
+        }
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -267,6 +631,8 @@ static struct address_space *as_current(void) {
 /* Forward declaration: the handle decoder is defined near the handle-based
  * wrappers at the end of this file, but as_fault_in_h() above uses it. */
 static struct address_space *as_of(u64 handle);
+static struct vma *find_vma(struct address_space *as, u64 vaddr);
+extern u32 as_file_page_writeback(u32 fs_kind, u32 ino, u64 file_off, u64 page_kva);
 
 extern void kprintf(const char *fmt, ...);
 
@@ -283,8 +649,260 @@ static u64 entry_phys(u64 e) {
     return e & 0x000FFFFFFFFFF000ULL;
 }
 
+static volatile u64 *resolve_pt(u64 pml4, u64 vaddr, int create, u64 leaf_flags);
+static volatile u64 *resolve_pd_entry(u64 pml4, u64 vaddr, int create, u64 leaf_flags);
+
+static void free_user_frame_locked(u64 frame) {
+    u32 pfn;
+    volatile u32 *rp;
+    u32 old;
+    if (frame == 0) {
+        return;
+    }
+    pfn = (u32)(frame / PAGE_SIZE);
+    rp = ref_ptr(pfn);
+    if (rp == 0) {
+        return;
+    }
+    spin_lock(&ref_lock);
+    old = ref_sub_ge1_locked(rp);
+    if (old <= 1) {
+        *rp = 0;
+        pmm_free_page(frame);
+    }
+    spin_unlock(&ref_lock);
+}
+
+static void drop_present_frame(struct address_space *as, u64 page_va, u64 frame) {
+    free_user_frame_locked(frame);
+    if (as != 0) {
+        memcg_uncharge(as->memcg_id, 1);
+        clock_remove_va((u64)as, page_va);
+        if (as->rss_pages > 0) {
+            as->rss_pages = as->rss_pages - 1;
+        }
+    }
+}
+
+static u32 pte_is_swap(u64 pte) {
+    return (pte & PTE_P) == 0 && (pte & PTE_SWAP) != 0;
+}
+
+static u32 pte_swap_slot(u64 pte) {
+    return (u32)((pte >> 12) & 0xFFFFFu);
+}
+
+static u64 swap_pte_encode(u32 slot) {
+    return (((u64)slot) << 12) | PTE_SWAP;
+}
+
+static int as_swap_out_page(struct address_space *as, u64 page_va, u64 pte,
+                            volatile u64 *pt, u32 idx) {
+    u64 frame;
+    u32 slot;
+    volatile u8 *src;
+    volatile u8 *dst;
+    u32 k;
+    u32 slot_idx;
+    if ((pte & PTE_P) == 0) {
+        return 0;
+    }
+    frame = entry_phys(pte);
+    slot = swap_alloc_slot();
+    if (slot == 0xFFFFFFFFu) {
+        return 0;
+    }
+    slot_idx = slot;
+    src = (volatile u8 *)(HHDM_BASE + frame);
+    dst = (volatile u8 *)(HHDM_BASE + swap_frames[slot_idx]);
+    if (dst == 0) {
+        swap_free_slot(slot_idx);
+        return 0;
+    }
+    for (k = 0; k < 4096; k++) {
+        dst[k] = src[k];
+    }
+    pt[idx] = swap_pte_encode(slot_idx);
+    invlpg_page(page_va);
+    drop_present_frame(as, page_va, frame);
+    as->swap_pages = as->swap_pages + 1;
+    return 1;
+}
+
+static u64 as_swap_in_page(struct address_space *as, u64 page_va, u64 pte,
+                           struct vma *vma) {
+    u32 slot;
+    u64 frame;
+    volatile u8 *src;
+    volatile u8 *dst;
+    u32 k;
+    volatile u64 *pt;
+    u32 i;
+    volatile u32 *rp;
+    if (!pte_is_swap(pte)) {
+        return 0;
+    }
+    slot = pte_swap_slot(pte);
+    if (slot >= MAX_SWAP_SLOTS || swap_frames[slot] == 0) {
+        return 0;
+    }
+    frame = pmm_alloc_page();
+    if (frame == 0) {
+        (void)as_clock_reclaim(8);
+        frame = pmm_alloc_page();
+    }
+    if (frame == 0) {
+        return 0;
+    }
+    if (!memcg_try_charge_reclaim(as, 1)) {
+        pmm_free_page(frame);
+        return 0;
+    }
+    src = (volatile u8 *)(HHDM_BASE + swap_frames[slot]);
+    dst = (volatile u8 *)(HHDM_BASE + frame);
+    for (k = 0; k < 4096; k++) {
+        dst[k] = src[k];
+    }
+    swap_free_slot(slot);
+    pt = resolve_pt(as->pml4, page_va, 1, PTE_U);
+    if (pt == 0) {
+        free_user_frame_locked(frame);
+        if (as->rss_pages > 0) {
+            as->rss_pages = as->rss_pages - 1;
+        }
+        return 0;
+    }
+    i = pt_i(page_va);
+    rp = ref_ptr((u32)(frame / PAGE_SIZE));
+    if (rp == 0) {
+        free_user_frame_locked(frame);
+        if (as->rss_pages > 0) {
+            as->rss_pages = as->rss_pages - 1;
+        }
+        return 0;
+    }
+  {
+    u64 flags_ref = cpu_irq_save();
+    spin_lock(&ref_lock);
+    *rp = 1;
+    spin_unlock(&ref_lock);
+    cpu_irq_restore(flags_ref);
+  }
+    pt[i] = frame | leaf_perms(vma) | PTE_A;
+    invlpg_page(page_va);
+    if (as->swap_pages > 0) {
+        as->swap_pages = as->swap_pages - 1;
+    }
+    as->rss_pages = as->rss_pages + 1;
+    clock_touch((u64)as, page_va);
+    return frame;
+}
+
+static int clock_reclaim_one(void) {
+    struct address_space *as;
+    u64 va;
+    volatile u64 *pt;
+    u64 pte;
+    u32 idx;
+    struct vma *vma;
+    u64 frame;
+    if (clock_len == 0) {
+        return 0;
+    }
+    if (clock_hand >= clock_len) {
+        clock_hand = 0;
+    }
+    as = (struct address_space *)clock_as[clock_hand];
+    va = clock_va[clock_hand];
+    clock_hand = clock_hand + 1;
+    if (as == 0) {
+        return 0;
+    }
+    pt = resolve_pt(as->pml4, va, 0, PTE_U);
+    if (pt == 0) {
+        return 0;
+    }
+    idx = pt_i(va);
+    pte = pt[idx];
+    if ((pte & PTE_P) == 0) {
+        return 0;
+    }
+    if (pte & PTE_A) {
+        pt[idx] = pte & ~((u64)PTE_A);
+        return 0;
+    }
+    vma = find_vma(as, va);
+    if (vma == 0) {
+        return 0;
+    }
+    if (vma->kind == VMA_ANON && vma->shared == 0) {
+        if (as_swap_out_page(as, va, pte, pt, idx)) {
+            as_reclaimed_pages = as_reclaimed_pages + 1;
+            return 1;
+        }
+        return 0;
+    }
+    if (vma->kind == VMA_FILE) {
+        frame = entry_phys(pte);
+        if (vma->shared != 0 && (pte & PTE_D) != 0) {
+            u64 foff = vma_foff(vma) + (va - vma->start);
+            (void)as_file_page_writeback(vma->fs_kind, vma->ino, foff,
+                                        HHDM_BASE + frame);
+        }
+        pt[idx] = 0;
+        invlpg_page(va);
+        drop_present_frame(as, va, frame);
+        as_reclaimed_pages = as_reclaimed_pages + 1;
+        return 1;
+    }
+    return 0;
+}
+
+static u32 as_clock_reclaim(u32 budget) {
+    u32 reclaimed = 0;
+    u32 guard = 0;
+    while (reclaimed < budget && clock_len > 0 && guard < budget * 8) {
+        guard = guard + 1;
+        if (clock_reclaim_one()) {
+            reclaimed = reclaimed + 1;
+        }
+    }
+    return reclaimed;
+}
+
+static u64 alloc_user_frame(struct address_space *as) {
+    u64 f;
+    u32 pass;
+    for (pass = 0; pass < 4; pass++) {
+        f = pmm_alloc_page();
+        if (f != 0) {
+            break;
+        }
+        if (as_clock_reclaim(16) == 0) {
+            break;
+        }
+    }
+    if (f == 0) {
+        if (as_oom_kill_hook != 0) {
+            (void)as_oom_kill_hook(0);
+            as_oom_kills = as_oom_kills + 1;
+        }
+        (void)as_clock_reclaim(32);
+        f = pmm_alloc_page();
+    }
+    if (f == 0 || as == 0) {
+        return f;
+    }
+    if (!memcg_try_charge_reclaim(as, 1)) {
+        pmm_free_page(f);
+        return 0;
+    }
+    as->rss_pages = as->rss_pages + 1;
+    return f;
+}
+
 static u64 alloc_zero_frame(void) {
-    u64 f = pmm_alloc_page();
+    u64 f = alloc_user_frame(as_current());
     if (f == 0) {
         return 0;
     }
@@ -332,9 +950,100 @@ static volatile u64 *resolve_pt(u64 pml4, u64 vaddr, int create, u64 leaf_flags)
         table(pd)[pd_i(vaddr)] = e;
     }
     if (e & (1u << 7)) {
-        return 0;                     /* 2 MiB huge leaf: unsupported here */
+        return 0;                     /* 2 MiB huge leaf: use resolve_pd_entry */
     }
     return table(entry_phys(e));
+}
+
+static volatile u64 *resolve_pd_entry(u64 pml4, u64 vaddr, int create, u64 leaf_flags) {
+    u64 e = table(pml4)[pml4_i(vaddr)];
+    if (!(e & PTE_P)) {
+        if (!create) {
+            return 0;
+        }
+        u64 f = alloc_zero_frame();
+        if (f == 0) {
+            return 0;
+        }
+        e = f | PTE_P | PTE_W | PTE_U;
+        table(pml4)[pml4_i(vaddr)] = e;
+    }
+    {
+        u64 pdpt = entry_phys(e);
+        e = table(pdpt)[pdpt_i(vaddr)];
+        if (!(e & PTE_P)) {
+            if (!create) {
+                return 0;
+            }
+            u64 f = alloc_zero_frame();
+            if (f == 0) {
+                return 0;
+            }
+            e = f | PTE_P | PTE_W | PTE_U;
+            table(pdpt)[pdpt_i(vaddr)] = e;
+        }
+        if (e & (1u << 7)) {
+            return 0;
+        }
+        {
+            volatile u64 *pd = table(entry_phys(e));
+            return &pd[pd_i(vaddr)];
+        }
+    }
+}
+
+static void split_huge_pmd(struct address_space *as, u64 page_va) {
+    volatile u64 *pd_e;
+    u64 e;
+    u64 huge_frame;
+    u64 pt_frame;
+    volatile u64 *pt;
+    u32 k;
+    u64 huge_base;
+    u32 base_pfn;
+    u32 folio_refs;
+    page_va = page_va & ~(HUGE_PAGE_SIZE - 1);
+    pd_e = resolve_pd_entry(as->pml4, page_va, 0, PTE_U);
+    if (pd_e == 0) {
+        return;
+    }
+    e = *pd_e;
+    if ((e & PTE_P) == 0 || (e & PTE_PS) == 0) {
+        return;
+    }
+    huge_frame = entry_phys(e);
+    huge_base = huge_frame;
+    base_pfn = (u32)(huge_base / PAGE_SIZE);
+    {
+        volatile u32 *rp = ref_ptr(base_pfn);
+        folio_refs = (rp != 0 && *rp != 0) ? *rp : 1;
+        if (rp != 0) {
+            *rp = 0;                  /* Folio head becomes per-4K owners */
+        }
+    }
+    pt_frame = alloc_zero_frame();
+    if (pt_frame == 0) {
+        {
+            volatile u32 *rp = ref_ptr(base_pfn);
+            if (rp != 0) {
+                *rp = folio_refs;
+            }
+        }
+        return;
+    }
+    pt = table(pt_frame);
+    for (k = 0; k < PT_ENTRIES; k++) {
+        u64 leaf = (huge_base + ((u64)k << 12)) | (e & ~((u64)PTE_PS));
+        volatile u32 *rp = ref_ptr(base_pfn + k);
+        leaf = leaf & ~((u64)1 << 7);
+        pt[k] = leaf;
+        if (rp != 0) {
+            *rp = folio_refs;         /* Each 4 KiB inherits folio share count */
+        }
+    }
+    *pd_e = pt_frame | PTE_P | PTE_W | PTE_U;
+    as_shootdown_range((u64)as, page_va, page_va + HUGE_PAGE_SIZE);
+    invlpg_page(page_va);
 }
 
 /* ---------------------------------------------------------------------------
@@ -344,10 +1053,21 @@ static volatile u64 *resolve_pt(u64 pml4, u64 vaddr, int create, u64 leaf_flags)
 void as_init(struct address_space *as) {
     u32 i;
     as->nvma = 0;
+    as->vma_extra = 0;
+    as->vma_cap = 0;
     as->brk_base = 0;
     as->brk_cur = 0;
+    as->brk_vma_end = 0;
     as->mmap_next = 0;
+    as->mmap_base = MMAP_BASE;
+    as->stack_top = 0;
+    as->rss_pages = 0;
+    as->swap_pages = 0;
     as->refs = 1;
+    as->memcg_id = 0;
+    as->numa_node = 0xFFFFFFFFu;
+    as->aslr_cookie = as_mix32((u32)((u64)as & 0xFFFFFFFFu));
+    as->wx_exempt = 0;
     for (i = 0; i < MAX_VMA; i++) {
         as->vmas[i].kind = VMA_FREE;
         as->vmas[i].start = 0;
@@ -390,36 +1110,57 @@ void as_activate(struct address_space *as) {
  * overlapping reservations are rejected. */
 int as_map_anon(struct address_space *as, u64 start, u64 size, u32 prot,
                 u32 shared) {
+    struct vma *nv;
     if ((start & 0xFFF) != 0 || size == 0) {
         return 0;
     }
+  {
     u64 end = (start + size + 0xFFF) & ~0xFFFULL;
     u32 i;
+    if (start != 0 && start < USER_MIN_VA) {
+        return 0;
+    }
+    if (strict_wx_reject(prot, as->wx_exempt)) {
+        return 0;
+    }
     for (i = 0; i < as->nvma; i++) {
-        if (start < as->vmas[i].end && as->vmas[i].start < end) {
+        struct vma *v = vma_at(as, i);
+        if (v == 0) {
+            break;
+        }
+        if (start < v->end && v->start < end) {
             return 0;                 /* Overlap */
         }
     }
-    if (as->nvma >= MAX_VMA) {
+    if (!vma_ensure_cap(as, as->nvma + 1)) {
         return 0;
     }
-    as->vmas[as->nvma].start = start;
-    as->vmas[as->nvma].end = end;
-    as->vmas[as->nvma].prot = normalize_vma_prot(prot);
-    as->vmas[as->nvma].kind = VMA_ANON;
-    as->vmas[as->nvma].shared = shared != 0 ? 1 : 0;
-    as->vmas[as->nvma].fs_kind = 0;
-    as->vmas[as->nvma].ino = 0;
-    as->vmas[as->nvma].file_off = 0;
+    nv = vma_at(as, as->nvma);
+    if (nv == 0) {
+        return 0;
+    }
+    nv->start = start;
+    nv->end = end;
+    nv->prot = normalize_vma_prot(prot);
+    nv->kind = VMA_ANON;
+    nv->shared = shared != 0 ? 1 : 0;
+    nv->fs_kind = 0;
+    nv->ino = 0;
+    vma_set_foff(nv, 0, 0);
     as->nvma++;
+  }
     return 1;
 }
 
 static struct vma *find_vma(struct address_space *as, u64 vaddr) {
     u32 i;
     for (i = 0; i < as->nvma; i++) {
-        if (vaddr >= as->vmas[i].start && vaddr < as->vmas[i].end) {
-            return &as->vmas[i];
+        struct vma *v = vma_at(as, i);
+        if (v == 0) {
+            break;
+        }
+        if (vaddr >= v->start && vaddr < v->end) {
+            return v;
         }
     }
     return 0;
@@ -429,7 +1170,7 @@ static void unmap_present_pages(struct address_space *as, u64 va, u64 len,
                                  struct vma *vma);
 
 static u64 leaf_perms(struct vma *vma) {
-    u64 e = PTE_P | PTE_U;            /* Anon user pages */
+    u64 e = PTE_P | PTE_U | PTE_A;    /* Anon user pages */
     if (vma->prot & PROT_WRITE) {
         e |= PTE_W;
     }
@@ -466,6 +1207,7 @@ static u32 ensure_zero_frame(void) {
 int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
     u64 page_va = vaddr & ~0xFFFULL;
     struct vma *vma = find_vma(as, page_va);
+    u64 handle = (u64)as;
     if (vma == 0) {
         return 0;
     }
@@ -474,12 +1216,67 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
         return 0;
     }
 
+    if ((vma_flags(vma) & VMA_F_HUGE) && (page_va & (HUGE_PAGE_SIZE - 1)) == 0) {
+        volatile u64 *pd_e = resolve_pd_entry(as->pml4, page_va, 1, PTE_U);
+        u64 pe;
+        if (pd_e != 0) {
+            pe = *pd_e;
+            if ((pe & PTE_P) == 0) {
+                u64 huge = pmm_alloc_pages(HUGE_ORDER);
+                u64 flags;
+                u32 pages = HUGE_PAGES;
+                if (huge == 0) {
+                    (void)as_clock_reclaim(8);
+                    huge = pmm_alloc_pages(HUGE_ORDER);
+                }
+                if (huge == 0 && as_oom_kill_hook != 0) {
+                    (void)as_oom_kill_hook(0);
+                    as_oom_kills = as_oom_kills + 1;
+                    (void)as_clock_reclaim(32);
+                    huge = pmm_alloc_pages(HUGE_ORDER);
+                }
+                if (huge == 0) {
+                    return 0;
+                }
+                if (!memcg_try_charge_reclaim(as, pages)) {
+                    pmm_free_pages(huge, HUGE_ORDER);
+                    return 0;
+                }
+                flags = PTE_P | PTE_U | PTE_A | PTE_PS;
+                if (vma->prot & PROT_WRITE) {
+                    flags = flags | PTE_W;
+                }
+                if ((vma->prot & PROT_EXEC) == 0) {
+                    flags = flags | ((u64)1 << 63);
+                }
+              {
+                volatile u32 *rp = ref_ptr((u32)(huge / PAGE_SIZE));
+                if (rp != 0) {
+                    *rp = 1;
+                }
+              }
+                *pd_e = huge | flags;
+                as->rss_pages = as->rss_pages + pages;
+                clock_touch(handle, page_va);
+                invlpg_page(page_va);
+                return 1;
+            }
+        }
+    }
+
     volatile u64 *pt = resolve_pt(as->pml4, vaddr, 1, PTE_U);
     if (pt == 0) {
         return 0;
     }
     u32 i = pt_i(vaddr);
     u64 pte = pt[i];
+
+    if (pte_is_swap(pte)) {
+        if (as_swap_in_page(as, page_va, pte, vma) != 0) {
+            return 1;
+        }
+        return 0;
+    }
 
     if (!(pte & PTE_P)) {
         if ((err & 0x2) && !(vma->prot & PROT_WRITE)) {
@@ -490,7 +1287,7 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
              * no reclaim — pin the owner at 1 + 1 per mapping under ref_lock
              * so N address spaces mapping the same page never underflow and
              * free a kernel-owned frame when exiting/unmapping. */
-            u64 frame = vma->file_off + (page_va - vma->start);
+            u64 frame = vma_foff(vma) + (page_va - vma->start);
             u32 pfn = (u32)(frame / PAGE_SIZE);
             u64 flags_ref;
             if (pfn >= MAX_FRAMES_AS) {
@@ -498,10 +1295,18 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
             }
             flags_ref = cpu_irq_save();
             spin_lock(&ref_lock);
-            if (frame_refs[pfn] == 0) {
-                frame_refs[pfn] = 2;
-            } else {
-                ref_add_locked(&frame_refs[pfn], 1);
+            {
+                volatile u32 *rp = ref_ptr(pfn);
+                if (rp == 0) {
+                    spin_unlock(&ref_lock);
+                    cpu_irq_restore(flags_ref);
+                    return 0;
+                }
+                if (*rp == 0) {
+                    *rp = 2;
+                } else {
+                    ref_add_locked(rp, 1);
+                }
             }
             spin_unlock(&ref_lock);
             cpu_irq_restore(flags_ref);
@@ -516,15 +1321,21 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
             if (frame == 0) {
                 return 0;
             }
-            foff = vma->file_off + (page_va - vma->start);
+            foff = vma_foff(vma) + (page_va - vma->start);
             if (!as_file_page_fill(vma->fs_kind, vma->ino, foff,
                                    HHDM_BASE + frame)) {
                 pmm_free_page(frame);
                 return 0;
             }
-            frame_refs[(u32)(frame / PAGE_SIZE)] = 1;
+          {
+            volatile u32 *rp = ref_ptr((u32)(frame / PAGE_SIZE));
+            if (rp != 0) {
+                *rp = 1;
+            }
+          }
             pt[i] = frame | leaf_perms(vma);
             private_faults++;
+            clock_touch(handle, page_va);
             invlpg_page(page_va);
             return 1;
         }
@@ -543,6 +1354,7 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
             frame_refs[(u32)(frame / PAGE_SIZE)] = 1;
             pt[i] = frame | leaf_perms(vma);
             private_faults++;
+            clock_touch(handle, page_va);
             invlpg_page(page_va);
             return 1;
         }
@@ -555,6 +1367,7 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
             frame_refs[(u32)(frame / PAGE_SIZE)] = 1;
             pt[i] = frame | leaf_perms(vma);
             private_faults++;
+            clock_touch(handle, page_va);
             invlpg_page(page_va);
             return 1;
         }
@@ -655,6 +1468,18 @@ static void cow_copy_pt(struct address_space *as, u64 va_base,
         u64 e = src_pt[i];
         u64 page_va = va_base + ((u64)i << 12);
         if (!(e & PTE_P)) {
+            /* Swapped-out anonymous leaf: share the slot (refcounted) so a
+             * child exit / swap-in cannot reclaim data the parent still owns. */
+            if ((e & PTE_SWAP) != 0) {
+                u32 slot = (u32)((e >> 12) & 0xFFFFFu);
+                if (slot < MAX_SWAP_SLOTS) {
+                    u64 flags_ref = cpu_irq_save();
+                    spin_lock(&ref_lock);
+                    swap_refs[slot] = swap_refs[slot] + 1;
+                    spin_unlock(&ref_lock);
+                    cpu_irq_restore(flags_ref);
+                }
+            }
             dst_pt[i] = e;
             continue;
         }
@@ -662,7 +1487,12 @@ static void cow_copy_pt(struct address_space *as, u64 va_base,
         u64 flags_ref = cpu_irq_save();
         spin_lock(&ref_lock);                    /* parent may COW-fault on
                                                   * another CPU concurrently */
-        ref_add_locked(&frame_refs[pfn], 1);
+        {
+            volatile u32 *rp = ref_ptr(pfn);
+            if (rp != 0) {
+                ref_add_locked(rp, 1);
+            }
+        }
         spin_unlock(&ref_lock);
         cpu_irq_restore(flags_ref);
         if ((e & PTE_W) && !vma_is_shared_at(as, page_va)) {
@@ -692,7 +1522,24 @@ static void cow_walk_pd(struct address_space *as, u64 va_base,
             continue;
         }
         if (e & (1u << 7)) {
-            dst_pd[i] = e;            /* Pass 2 MiB leaves through untouched */
+            u64 page_va = va_base + ((u64)i << 21);
+            u32 pfn = (u32)(entry_phys(e) / PAGE_SIZE);
+            u64 flags_ref = cpu_irq_save();
+            volatile u32 *rp = ref_ptr(pfn);
+            spin_lock(&ref_lock);
+            if (rp != 0) {
+                ref_add_locked(rp, 1);
+            }
+            spin_unlock(&ref_lock);
+            cpu_irq_restore(flags_ref);
+            if ((e & PTE_W) && !vma_is_shared_at(as, page_va)) {
+                u64 ro = e & ~(u64)PTE_W;
+                src_pd[i] = ro;
+                dst_pd[i] = ro;
+            } else {
+                dst_pd[i] = e;
+            }
+            as_shootdown_range((u64)as, page_va, page_va + HUGE_PAGE_SIZE);
             continue;
         }
         u64 f = alloc_zero_frame();
@@ -731,13 +1578,33 @@ void as_cow_clone(struct address_space *dst, struct address_space *src) {
     u32 i;
     as_init(dst);
 
+    if (!vma_ensure_cap(dst, src->nvma)) {
+        return;
+    }
+    if (src->vma_cap > MAX_VMA) {
+        dst->vma_cap = src->vma_cap;
+    }
     /* Duplicate the VMA reservations. */
     dst->nvma = src->nvma;
+    dst->rss_pages = src->rss_pages;
+    dst->swap_pages = src->swap_pages;
     dst->brk_base = src->brk_base;
     dst->brk_cur = src->brk_cur;
+    dst->brk_vma_end = src->brk_vma_end;
     dst->mmap_next = src->mmap_next;
+    dst->mmap_base = src->mmap_base;
+    dst->stack_top = src->stack_top;
+    dst->memcg_id = src->memcg_id;
+    dst->numa_node = src->numa_node;
+    dst->aslr_cookie = src->aslr_cookie;
+    dst->wx_exempt = src->wx_exempt;
     for (i = 0; i < src->nvma; i++) {
-        dst->vmas[i] = src->vmas[i];
+        struct vma *sv = vma_at(src, i);
+        struct vma *dv = vma_at(dst, i);
+        if (sv == 0 || dv == 0) {
+            break;
+        }
+        *dv = *sv;
     }
     as_vdso_attach(dst);
 
@@ -775,7 +1642,19 @@ void as_cow_clone(struct address_space *dst, struct address_space *src) {
  * Refcounted leaves are freed only when this is the last owner.
  * ------------------------------------------------------------------------- */
 
-static void release_pt(volatile u64 *pt, u64 pt_phys) {
+static void release_leaf_account(struct address_space *as, u64 pages) {
+    if (as == 0 || pages == 0) {
+        return;
+    }
+    memcg_uncharge(as->memcg_id, pages);
+    if (as->rss_pages >= pages) {
+        as->rss_pages = as->rss_pages - pages;
+    } else {
+        as->rss_pages = 0;
+    }
+}
+
+static void release_pt(struct address_space *as, volatile u64 *pt, u64 pt_phys) {
     u32 i;
     for (i = 0; i < PT_ENTRIES; i++) {
         u64 e = pt[i];
@@ -784,20 +1663,32 @@ static void release_pt(volatile u64 *pt, u64 pt_phys) {
             u64 flags_ref = cpu_irq_save();
             spin_lock(&ref_lock);
             {
-                u32 old = ref_sub_ge1_locked(&frame_refs[pfn]);
-                if (old <= 1) {
-                    frame_refs[pfn] = 0;
-                    pmm_free_page(entry_phys(e));
+                volatile u32 *rp = ref_ptr(pfn);
+                u32 old = 0;
+                if (rp != 0) {
+                    old = ref_sub_ge1_locked(rp);
+                    if (old <= 1) {
+                        *rp = 0;
+                        pmm_free_page(entry_phys(e));
+                        release_leaf_account(as, 1);
+                    }
                 }
             }
             spin_unlock(&ref_lock);
             cpu_irq_restore(flags_ref);
+        } else if ((e & PTE_SWAP) != 0) {
+            u32 slot = (u32)((e >> 12) & 0xFFFFFu);
+            swap_free_slot(slot);
+            if (as != 0 && as->swap_pages > 0) {
+                as->swap_pages = as->swap_pages - 1;
+            }
+            pt[i] = 0;
         }
     }
     pmm_free_page(pt_phys);
 }
 
-static void release_pd(volatile u64 *pd, u64 pd_phys) {
+static void release_pd(struct address_space *as, volatile u64 *pd, u64 pd_phys) {
     u32 i;
     for (i = 0; i < PT_ENTRIES; i++) {
         u64 e = pd[i];
@@ -805,15 +1696,31 @@ static void release_pd(volatile u64 *pd, u64 pd_phys) {
             continue;
         }
         if (e & (1u << 7)) {
-            pmm_free_pages(entry_phys(e), 9);   /* 2 MiB block, order 9 */
+            u32 pfn = (u32)(entry_phys(e) / PAGE_SIZE);
+            u64 flags_ref = cpu_irq_save();
+            volatile u32 *rp = ref_ptr(pfn);
+            spin_lock(&ref_lock);
+            if (rp != 0) {
+                u32 old = ref_sub_ge1_locked(rp);
+                if (old <= 1) {
+                    *rp = 0;
+                    pmm_free_pages(entry_phys(e), HUGE_ORDER);
+                    release_leaf_account(as, HUGE_PAGES);
+                }
+            } else {
+                pmm_free_pages(entry_phys(e), HUGE_ORDER);
+                release_leaf_account(as, HUGE_PAGES);
+            }
+            spin_unlock(&ref_lock);
+            cpu_irq_restore(flags_ref);
         } else {
-            release_pt(table(entry_phys(e)), entry_phys(e));
+            release_pt(as, table(entry_phys(e)), entry_phys(e));
         }
     }
     pmm_free_page(pd_phys);
 }
 
-static void release_pdpt(volatile u64 *pdpt, u64 pdpt_phys) {
+static void release_pdpt(struct address_space *as, volatile u64 *pdpt, u64 pdpt_phys) {
     u32 i;
     for (i = 0; i < PT_ENTRIES; i++) {
         u64 e = pdpt[i];
@@ -823,7 +1730,7 @@ static void release_pdpt(volatile u64 *pdpt, u64 pdpt_phys) {
         if (e & (1u << 7)) {
             continue;                       /* Boot 1 GiB maps are shared */
         }
-        release_pd(table(entry_phys(e)), entry_phys(e));
+        release_pd(as, table(entry_phys(e)), entry_phys(e));
     }
     pmm_free_page(pdpt_phys);
 }
@@ -831,10 +1738,11 @@ static void release_pdpt(volatile u64 *pdpt, u64 pdpt_phys) {
 void as_destroy(struct address_space *as) {
     u32 i;
     volatile u64 *p;
+    active_as_unregister((u64)as);
     /* Flush MAP_SHARED dirty file pages before page tables go away. */
     for (i = 0; i < as->nvma; i++) {
-        struct vma *v = &as->vmas[i];
-        if (v->kind == VMA_FILE && v->shared != 0) {
+        struct vma *v = vma_at(as, i);
+        if (v != 0 && v->kind == VMA_FILE && v->shared != 0) {
             unmap_present_pages(as, v->start, v->end - v->start, v);
         }
     }
@@ -844,11 +1752,16 @@ void as_destroy(struct address_space *as) {
         if (!(e & PTE_P)) {
             continue;
         }
-        release_pdpt(table(entry_phys(e)), entry_phys(e));
+        release_pdpt(as, table(entry_phys(e)), entry_phys(e));
     }
     pmm_free_page(as->pml4);
     as->pml4 = 0;
     as->nvma = 0;
+    if (as->vma_extra != 0) {
+        kfree((void *)as->vma_extra);
+        as->vma_extra = 0;
+        as->vma_cap = 0;
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -891,11 +1804,21 @@ int as_fault_in_h(u64 handle, u64 vaddr, u64 err) {
 }
 
 u64 as_translate(struct address_space *as, u64 vaddr) {
+    volatile u64 *pd_e = resolve_pd_entry(as->pml4, vaddr, 0, 0);
+    if (pd_e != 0) {
+        u64 e = *pd_e;
+        if ((e & PTE_P) && (e & PTE_PS)) {
+            return entry_phys(e) | (vaddr & (HUGE_PAGE_SIZE - 1));
+        }
+    }
     volatile u64 *pt = resolve_pt(as->pml4, vaddr, 0, 0);
     if (pt == 0) {
         return 0;
     }
     u64 e = pt[pt_i(vaddr)];
+    if (pte_is_swap(e)) {
+        return e;
+    }
     if (!(e & PTE_P)) {
         return 0;
     }
@@ -1117,14 +2040,10 @@ void as_selftest(void) {
  * as opaque u64 handles = kernel virtual addresses of slab-allocated structs).
  * ------------------------------------------------------------------------- */
 
-extern void *kmalloc(u64 size);
-extern void kfree(void *ptr);
-
 /* Allocate and initialize a fresh address space. Returns 0 on OOM. */
 u64 as_create(void) {
-    /* pml4 + vmas[MAX_VMA] (48B each) + nvma/pad + brk_base/cur + mmap_next + refs */
-    struct address_space *as = (struct address_space *)kmalloc(
-        8 + MAX_VMA * 48 + 8 + 8 + 8 + 8 + 8);
+    struct address_space *as = (struct address_space *)kmalloc(AS_KMALLOC_BYTES);
+    u64 handle;
     if (as == 0) {
         return 0;
     }
@@ -1133,8 +2052,26 @@ u64 as_create(void) {
         kfree(as);
         return 0;
     }
+    if (as_aslr_en) {
+        as->mmap_base = MMAP_BASE + ((u64)(as->aslr_cookie & 0x3FFu) * 0x10000ULL);
+        if (as->mmap_base + ASLR_MMAP_SLIDE > MMAP_LIMIT) {
+            as->mmap_base = MMAP_BASE;
+        }
+    } else {
+        as->mmap_base = MMAP_BASE;
+    }
+    as->mmap_next = as->mmap_base;
+    as_map_anon(as, 0, USER_MIN_VA, PROT_NONE, 0);
+    {
+        struct vma *g = vma_at(as, as->nvma - 1);
+        if (g != 0) {
+            vma_set_foff(g, 0, VMA_F_GUARD);
+        }
+    }
     as_vdso_attach(as);
-    return (u64)as;
+    handle = (u64)as;
+    active_as_register(handle);
+    return handle;
 }
 
 static struct address_space *as_of(u64 handle) {
@@ -1193,21 +2130,47 @@ int as_map_phys_h(u64 handle, u64 start, u64 size, u64 phys) {
  * moves; touched pages demand-allocate through the ordinary #PF path. */
 u64 as_brk_h(u64 handle, u64 newbrk) {
     struct address_space *as = as_of(handle);
+    u64 heap_base;
     if (as == 0) {
         return (u64)(-1);
     }
+    if (as_aslr_en) {
+        heap_base = HEAP_BASE + ((u64)(as->aslr_cookie & 0x1FFu) * 0x10000ULL);
+    } else {
+        heap_base = HEAP_BASE;
+    }
     if (as->brk_base == 0) {
-        if (!as_map_anon(as, HEAP_BASE, HEAP_SIZE, PROT_READ | PROT_WRITE, 0)) {
+        if (!as_map_anon(as, heap_base, HEAP_SIZE, PROT_READ | PROT_WRITE, 0)) {
             return (u64)(-1);
         }
-        as->brk_base = HEAP_BASE;
-        as->brk_cur = HEAP_BASE;
+        as->brk_base = heap_base;
+        as->brk_cur = heap_base;
+        as->brk_vma_end = heap_base + HEAP_SIZE;
+        {
+            struct vma *h = find_vma(as, heap_base);
+            if (h != 0) {
+                vma_set_foff(h, 0, VMA_F_HEAP);
+            }
+        }
     }
     if (newbrk == 0) {
         return as->brk_cur;
     }
-    if (newbrk < as->brk_base || newbrk > as->brk_base + HEAP_SIZE) {
+    if (newbrk < as->brk_base) {
         return (u64)(-1);
+    }
+    if (newbrk > as->brk_base + HEAP_MAX_SIZE) {
+        return (u64)(-1);
+    }
+    if (newbrk > as->brk_vma_end) {
+        u64 grow = newbrk - as->brk_vma_end;
+        u64 new_end = (as->brk_vma_end + grow + 0xFFF) & ~0xFFFULL;
+        struct vma *h = find_vma(as, as->brk_base);
+        if (h == 0) {
+            return (u64)(-1);
+        }
+        h->end = new_end;
+        as->brk_vma_end = new_end;
     }
     as->brk_cur = newbrk;
     return newbrk;
@@ -1240,7 +2203,7 @@ u64 as_mmap_anon_h(u64 handle, u64 addr, u64 len, u32 prot, u32 shared) {
             }
         }
     }
-    hint = as->mmap_next != 0 ? as->mmap_next : MMAP_BASE;
+    hint = as->mmap_next != 0 ? as->mmap_next : as->mmap_base;
     if (hint + len < hint || hint + len > MMAP_LIMIT) {
         return 0;
     }
@@ -1385,6 +2348,9 @@ static void unmap_present_pages(struct address_space *as, u64 va, u64 len,
         u32 b;
         for (b = 0; b < SD_BATCH && off < len; b++) {
             u64 page_va = (va + off) & ~0xFFFULL;
+            if (vma != 0 && (vma_flags(vma) & VMA_F_HUGE)) {
+                split_huge_pmd(as, page_va);
+            }
             volatile u64 *pt = resolve_pt(as->pml4, page_va, 0, PTE_U);
             if (pt != 0) {
                 u64 e = pt[pt_i(page_va)];
@@ -1394,7 +2360,7 @@ static void unmap_present_pages(struct address_space *as, u64 va, u64 len,
                     if (vma != 0 && vma->kind == VMA_FILE && vma->shared != 0
                         && (e & PTE_W) != 0
                         && (e & PTE_D) != 0) {
-                        u64 foff = vma->file_off + (page_va - vma->start);
+                        u64 foff = vma_foff(vma) + (page_va - vma->start);
                         (void)as_file_page_writeback(vma->fs_kind, vma->ino, foff,
                                                      HHDM_BASE + frame);
                     }
@@ -1403,6 +2369,13 @@ static void unmap_present_pages(struct address_space *as, u64 va, u64 len,
                     pending[npend] = frame;
                     npend = npend + 1;
                     batch_end = page_va + PAGE_SIZE;
+                } else if ((e & PTE_SWAP) != 0) {
+                    u32 slot = (u32)((e >> 12) & 0xFFFFFu);
+                    pt[pt_i(page_va)] = 0;
+                    swap_free_slot(slot);
+                    if (as->swap_pages > 0) {
+                        as->swap_pages = as->swap_pages - 1;
+                    }
                 }
             }
             off += PAGE_SIZE;
@@ -1416,10 +2389,25 @@ static void unmap_present_pages(struct address_space *as, u64 va, u64 len,
             spin_lock(&ref_lock);
             for (k = 0; k < npend; k++) {
                 u64 frame = pending[k];
-                u32 old = ref_sub_ge1_locked(&frame_refs[(u32)(frame / PAGE_SIZE)]);
-                if (old == 1 && frame != zero_frame) {
+                u32 pfn = (u32)(frame / PAGE_SIZE);
+                volatile u32 *rp = ref_ptr(pfn);
+                u32 old = 0;
+                if (rp != 0) {
+                    old = ref_sub_ge1_locked(rp);
+                    if (old == 1 && frame != zero_frame) {
+                        *rp = 0;
+                        pmm_free_page(frame);
+                    }
+                } else if (frame != zero_frame) {
                     pmm_free_page(frame);
                 }
+                if (as != 0) {
+                    memcg_uncharge(as->memcg_id, 1);
+                    if (as->rss_pages > 0) {
+                        as->rss_pages = as->rss_pages - 1;
+                    }
+                }
+                clock_remove_va((u64)as, batch_start + ((u64)k << 12));
             }
             spin_unlock(&ref_lock);
             cpu_irq_restore(flags_ref);
@@ -1439,6 +2427,10 @@ static void apply_prot_present(struct address_space *as, u64 va, u64 len,
     u32 none = (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0 ? 1 : 0;
     while (off < len) {
         u64 page_va = (va + off) & ~0xFFFULL;
+        struct vma *huge_vma = find_vma(as, page_va);
+        if (huge_vma != 0 && (vma_flags(huge_vma) & VMA_F_HUGE)) {
+            split_huge_pmd(as, page_va & ~(HUGE_PAGE_SIZE - 1ULL));
+        }
         volatile u64 *pt = resolve_pt(as->pml4, page_va, 0, PTE_U);
         if (pt != 0) {
             u64 e = pt[pt_i(page_va)];
@@ -1507,7 +2499,8 @@ int as_mprotect_h(u64 handle, u64 uva, u64 len, u32 prot) {
         return 0;
     }
     for (i = 0; i < as->nvma; i++) {
-        if (start >= as->vmas[i].start && end <= as->vmas[i].end) {
+        struct vma *cand = vma_at(as, i);
+        if (cand != 0 && start >= cand->start && end <= cand->end) {
             idx = i;
             break;
         }
@@ -1515,7 +2508,10 @@ int as_mprotect_h(u64 handle, u64 uva, u64 len, u32 prot) {
     if (idx == (u32)-1) {
         return 0;
     }
-    v = &as->vmas[idx];
+    v = vma_at(as, idx);
+    if (v == 0) {
+        return 0;
+    }
     new_prot = normalize_vma_prot(prot);
     apply_prot_present(as, start, end - start, new_prot, v->shared);
 
@@ -1526,7 +2522,7 @@ int as_mprotect_h(u64 handle, u64 uva, u64 len, u32 prot) {
     if (start == v->start) {
         /* Prefix: shrink old VMA from the left, insert new prot VMA ahead. */
         struct vma head;
-        if (as->nvma >= MAX_VMA) {
+        if (!vma_ensure_cap(as, as->nvma + 1)) {
             return 0;
         }
         head.start = start;
@@ -1536,23 +2532,32 @@ int as_mprotect_h(u64 handle, u64 uva, u64 len, u32 prot) {
         head.shared = v->shared;
         head.fs_kind = v->fs_kind;
         head.ino = v->ino;
-        head.file_off = v->file_off;
+        vma_set_foff(&head, vma_foff(v), vma_flags(v));
         if (v->kind == VMA_FILE) {
-            v->file_off += (end - start);
+            vma_set_foff(v, vma_foff(v) + (end - start), vma_flags(v));
         }
         v->start = end;
         /* Shift right to make room at idx. */
         for (i = as->nvma; i > idx; i--) {
-            as->vmas[i] = as->vmas[i - 1];
+            struct vma *dst = vma_at(as, i);
+            struct vma *src = vma_at(as, i - 1);
+            if (dst != 0 && src != 0) {
+                *dst = *src;
+            }
         }
-        as->vmas[idx] = head;
+        {
+            struct vma *slot = vma_at(as, idx);
+            if (slot != 0) {
+                *slot = head;
+            }
+        }
         as->nvma++;
         return 1;
     }
     if (end == v->end) {
         /* Suffix: shrink old end, append new prot VMA. */
         struct vma tail;
-        if (as->nvma >= MAX_VMA) {
+        if (!vma_ensure_cap(as, as->nvma + 1)) {
             return 0;
         }
         v->end = start;
@@ -1564,11 +2569,16 @@ int as_mprotect_h(u64 handle, u64 uva, u64 len, u32 prot) {
         tail.fs_kind = v->fs_kind;
         tail.ino = v->ino;
         if (v->kind == VMA_FILE) {
-            tail.file_off = v->file_off + (start - v->start);
+            vma_set_foff(&tail, vma_foff(v) + (start - v->start), vma_flags(v));
         } else {
-            tail.file_off = 0;
+            vma_set_foff(&tail, 0, vma_flags(v));
         }
-        as->vmas[as->nvma] = tail;
+        {
+            struct vma *slot = vma_at(as, as->nvma);
+            if (slot != 0) {
+                *slot = tail;
+            }
+        }
         as->nvma++;
         return 1;
     }
@@ -1577,7 +2587,7 @@ int as_mprotect_h(u64 handle, u64 uva, u64 len, u32 prot) {
         struct vma mid;
         struct vma right;
         u64 old_end = v->end;
-        if (as->nvma + 1 >= MAX_VMA) {
+        if (!vma_ensure_cap(as, as->nvma + 2)) {
             return 0;
         }
         mid.start = start;
@@ -1588,9 +2598,9 @@ int as_mprotect_h(u64 handle, u64 uva, u64 len, u32 prot) {
         mid.fs_kind = v->fs_kind;
         mid.ino = v->ino;
         if (v->kind == VMA_FILE) {
-            mid.file_off = v->file_off + (start - v->start);
+            vma_set_foff(&mid, vma_foff(v) + (start - v->start), vma_flags(v));
         } else {
-            mid.file_off = 0;
+            vma_set_foff(&mid, 0, vma_flags(v));
         }
         right.start = end;
         right.end = old_end;
@@ -1600,14 +2610,24 @@ int as_mprotect_h(u64 handle, u64 uva, u64 len, u32 prot) {
         right.fs_kind = v->fs_kind;
         right.ino = v->ino;
         if (v->kind == VMA_FILE) {
-            right.file_off = v->file_off + (end - v->start);
+            vma_set_foff(&right, vma_foff(v) + (end - v->start), vma_flags(v));
         } else {
-            right.file_off = 0;
+            vma_set_foff(&right, 0, vma_flags(v));
         }
         v->end = start;
-        as->vmas[as->nvma] = mid;
+        {
+            struct vma *slot = vma_at(as, as->nvma);
+            if (slot != 0) {
+                *slot = mid;
+            }
+        }
         as->nvma++;
-        as->vmas[as->nvma] = right;
+        {
+            struct vma *slot = vma_at(as, as->nvma);
+            if (slot != 0) {
+                *slot = right;
+            }
+        }
         as->nvma++;
         return 1;
     }
@@ -1632,7 +2652,8 @@ int as_munmap_h(u64 handle, u64 uva, u64 len) {
         return 0;                       /* wrap */
     }
     for (i = 0; i < as->nvma; i++) {
-        if (start >= as->vmas[i].start && end <= as->vmas[i].end) {
+        struct vma *cand = vma_at(as, i);
+        if (cand != 0 && start >= cand->start && end <= cand->end) {
             idx = i;
             break;
         }
@@ -1640,18 +2661,25 @@ int as_munmap_h(u64 handle, u64 uva, u64 len) {
     if (idx == (u32)-1) {
         return 0;                      /* not fully covered by one VMA */
     }
-    v = &as->vmas[idx];
+    v = vma_at(as, idx);
+    if (v == 0) {
+        return 0;
+    }
     unmap_present_pages(as, start, end - start, v);
 
     if (start == v->start && end == v->end) {
         /* Whole VMA: drop the reservation, keeping the array compact. */
         for (i = idx; i + 1 < as->nvma; i++) {
-            as->vmas[i] = as->vmas[i + 1];
+            struct vma *dst = vma_at(as, i);
+            struct vma *src = vma_at(as, i + 1);
+            if (dst != 0 && src != 0) {
+                *dst = *src;
+            }
         }
         as->nvma--;
     } else if (start == v->start) {
         if (v->kind == VMA_FILE) {
-            v->file_off += (end - start);
+            vma_set_foff(v, vma_foff(v) + (end - start), vma_flags(v));
         }
         v->start = end;
     } else if (end == v->end) {
@@ -1661,7 +2689,7 @@ int as_munmap_h(u64 handle, u64 uva, u64 len) {
         struct vma tail;
         u64 old_end = v->end;
         u32 prot = v->prot;
-        if (as->nvma >= MAX_VMA) {
+        if (!vma_ensure_cap(as, as->nvma + 1)) {
             return 0;                  /* cannot represent the split */
         }
         v->end = start;
@@ -1673,11 +2701,16 @@ int as_munmap_h(u64 handle, u64 uva, u64 len) {
         tail.fs_kind = v->fs_kind;
         tail.ino = v->ino;
         if (v->kind == VMA_FILE) {
-            tail.file_off = v->file_off + (end - v->start);
+            vma_set_foff(&tail, vma_foff(v) + (end - v->start), vma_flags(v));
         } else {
-            tail.file_off = 0;
+            vma_set_foff(&tail, 0, vma_flags(v));
         }
-        as->vmas[as->nvma] = tail;
+        {
+            struct vma *slot = vma_at(as, as->nvma);
+            if (slot != 0) {
+                *slot = tail;
+            }
+        }
         as->nvma++;
     }
     return 1;
@@ -1793,8 +2826,7 @@ u64 as_fork_h(u64 parent_handle) {
     if (parent_handle == 0) {
         return 0;
     }
-    child = (struct address_space *)kmalloc(
-        8 + MAX_VMA * 48 + 8 + 8 + 8 + 8 + 8);
+    child = (struct address_space *)kmalloc(AS_KMALLOC_BYTES);
     if (child == 0) {
         return 0;
     }
@@ -1852,14 +2884,20 @@ int as_user_range_ok(u64 handle, u64 va, u64 len) {
     if (as == 0 || len == 0) {
         return 0;
     }
+    if (va < USER_MIN_VA) {
+        return 0;                    /* null-page / low-VA isolation */
+    }
     end = va + len;
-    if (end < va) {
-        return 0;                    /* address wrap */
+    if (end < va || end > 0x0000800000000000ULL) {
+        return 0;                    /* wrap or non-canonical */
     }
     while (va < end) {
         vma = find_vma(as, va);
         if (vma == 0 || vma->end <= va) {
             return 0;
+        }
+        if ((vma->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0) {
+            return 0;                /* PROT_NONE guard VMA is not accessible */
         }
         if (end <= vma->end) {
             return 1;
@@ -1979,9 +3017,203 @@ u64 as_vma_kb_h(u64 handle) {
         return 0;
     }
     for (i = 0; i < as->nvma; i++) {
-        if (as->vmas[i].kind != VMA_FREE && as->vmas[i].end > as->vmas[i].start) {
-            bytes += as->vmas[i].end - as->vmas[i].start;
+        struct vma *v = vma_at(as, i);
+        if (v == 0) {
+            break;
+        }
+        if (v->kind != VMA_FREE && v->end > v->start) {
+            bytes += v->end - v->start;
         }
     }
     return bytes / 1024;
+}
+
+/* MAP_HUGETLB: reserve a 2 MiB-aligned anonymous huge mapping. */
+u64 as_mmap_huge_h(u64 handle, u64 addr, u64 len, u32 prot) {
+    struct address_space *as = as_of(handle);
+    u64 hint;
+    u64 end;
+    struct vma *nv;
+    if (as == 0 || len == 0) {
+        return 0;
+    }
+    len = (len + HUGE_PAGE_SIZE - 1) & ~(HUGE_PAGE_SIZE - 1);
+    if (len == 0) {
+        return 0;
+    }
+    if (addr != 0) {
+        if ((addr & (HUGE_PAGE_SIZE - 1)) != 0) {
+            return 0;
+        }
+        hint = addr;
+    } else {
+        hint = (as->mmap_next != 0 ? as->mmap_next : as->mmap_base);
+        hint = (hint + HUGE_PAGE_SIZE - 1) & ~(HUGE_PAGE_SIZE - 1);
+    }
+    end = hint + len;
+    if (end <= hint || end > MMAP_LIMIT) {
+        return 0;
+    }
+    if (!as_map_anon(as, hint, len, prot, 0)) {
+        return 0;
+    }
+    nv = find_vma(as, hint);
+    if (nv == 0) {
+        return 0;
+    }
+    vma_set_foff(nv, vma_foff(nv), vma_flags(nv) | VMA_F_HUGE);
+    if (end > as->mmap_next) {
+        as->mmap_next = end;
+    }
+    return hint;
+}
+
+/* Guard page below the demand stack mapping (PROT_NONE isolation). */
+int as_stack_guard_h(u64 handle, u64 stack_low, u64 stack_size) {
+    struct address_space *as = as_of(handle);
+    u64 guard_base;
+    if (as == 0 || stack_size < PAGE_SIZE) {
+        return 0;
+    }
+    guard_base = stack_low - PAGE_SIZE;
+    if (!as_map_anon(as, guard_base, PAGE_SIZE, PROT_NONE, 0)) {
+        return 0;
+    }
+    {
+        struct vma *g = find_vma(as, guard_base);
+        if (g != 0) {
+            vma_set_foff(g, 0, VMA_F_GUARD | VMA_F_STACK);
+        }
+    }
+    {
+        struct vma *s = find_vma(as, stack_low);
+        if (s != 0) {
+            vma_set_foff(s, vma_foff(s), vma_flags(s) | VMA_F_STACK);
+        }
+    }
+    if (as_aslr_en) {
+        as->stack_top = stack_low + stack_size
+                        + ((u64)(as->aslr_cookie & 0xFFu) * ASLR_STACK_SLIDE);
+    } else {
+        as->stack_top = stack_low + stack_size;
+    }
+    return 1;
+}
+
+void as_memcg_set_limit(u32 id, u64 pages) {
+    if (id < MAX_MEMCG) {
+        memcg_limit[id] = pages;
+    }
+}
+
+u64 as_memcg_usage(u32 id) {
+    return id < MAX_MEMCG ? memcg_usage[id] : 0;
+}
+
+u64 as_memcg_failcnt(u32 id) {
+    return id < MAX_MEMCG ? memcg_failcnt[id] : 0;
+}
+
+u64 as_swap_pages_total(void) {
+    return swap_slot_count;
+}
+
+u64 as_swap_pages_used(void) {
+    u32 i;
+    u32 used = 0;
+    for (i = 0; i < MAX_SWAP_SLOTS; i++) {
+        if (swap_refs[i] != 0) {
+            used = used + 1;
+        }
+    }
+    return used;
+}
+
+u64 as_memory_score_h(u64 handle) {
+    struct address_space *as = as_of(handle);
+    if (as == 0) {
+        return 0;
+    }
+    return as->rss_pages + as->swap_pages;
+}
+
+u64 as_rss_pages_h(u64 handle) {
+    struct address_space *as = as_of(handle);
+    return as != 0 ? as->rss_pages : 0;
+}
+
+u64 as_swap_pages_h(u64 handle) {
+    struct address_space *as = as_of(handle);
+    return as != 0 ? as->swap_pages : 0;
+}
+
+u64 as_reclaimed_total(void) {
+    return as_reclaimed_pages;
+}
+
+u64 as_oom_kills_total(void) {
+    return as_oom_kills;
+}
+
+void as_set_aslr(u32 on) {
+    as_aslr_en = on != 0 ? 1 : 0;
+}
+
+u32 as_get_aslr(void) {
+    return as_aslr_en;
+}
+
+void as_set_wx_strict(u32 on) {
+    as_wx_strict_en = on != 0 ? 1 : 0;
+}
+
+u32 as_get_wx_strict(void) {
+    return as_wx_strict_en;
+}
+
+u64 as_pie_base_h(u64 handle) {
+    struct address_space *as = as_of(handle);
+    if (as == 0 || as_aslr_en == 0) {
+        return 0x400000ULL;
+    }
+    return ASLR_PIE_BASE + ((u64)(as->aslr_cookie & 0xFFFu) * 0x10000ULL);
+}
+
+int as_user_access_ok(u64 handle, u64 va, u64 len, u32 req_prot) {
+    struct address_space *as = as_of(handle);
+    u64 end;
+    struct vma *vma;
+    if (as == 0 || len == 0) {
+        return 0;
+    }
+    if (va < USER_MIN_VA) {
+        return 0;
+    }
+    end = va + len;
+    if (end < va || end > 0x0000800000000000ULL) {
+        return 0;
+    }
+    while (va < end) {
+        vma = find_vma(as, va);
+        if (vma == 0 || vma->end <= va) {
+            return 0;
+        }
+        if ((vma->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0) {
+            return 0;                 /* PROT_NONE / guard VMA */
+        }
+        if ((req_prot & PROT_READ) && !(vma->prot & PROT_READ)) {
+            return 0;
+        }
+        if ((req_prot & PROT_WRITE) && !(vma->prot & PROT_WRITE)) {
+            return 0;
+        }
+        if ((req_prot & PROT_EXEC) && !(vma->prot & PROT_EXEC)) {
+            return 0;
+        }
+        if (end <= vma->end) {
+            return 1;
+        }
+        va = vma->end;
+    }
+    return 1;
 }

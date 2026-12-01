@@ -154,6 +154,18 @@ USYSC1 u_uname, 63
 ; long u_nanosleep(const void *req, void *rem) -- Linux nr 35
 USYSC1 u_nanosleep, 35
 
+; long u_getitimer(long which, void *curr) -- Linux nr 36
+global u_getitimer
+USYSC1 u_getitimer, 36
+
+; long u_alarm(long seconds) -- Linux nr 37
+global u_alarm
+USYSC1 u_alarm, 37
+
+; long u_setitimer(long which, const void *newv, void *oldv) -- Linux nr 38
+global u_setitimer
+USYSC1 u_setitimer, 38
+
 ; long u_clock_gettime(long clockid, void *tp) -- Linux nr 228
 USYSC1 u_clock_gettime, 228
 

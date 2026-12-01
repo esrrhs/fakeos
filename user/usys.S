@@ -34,6 +34,9 @@
     USYSC1 u_getppid, 110
     USYSC1 u_uname, 63
     USYSC1 u_nanosleep, 35
+    USYSC1 u_getitimer, 36
+    USYSC1 u_alarm, 37
+    USYSC1 u_setitimer, 38
     USYSC1 u_clock_gettime, 228
     USYSC1 u_nice, 503
     USYSC1 u_nat_channel_create, 504

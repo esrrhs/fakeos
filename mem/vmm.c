@@ -251,6 +251,25 @@ int vmm_unmap(u64 root, u64 vaddr) {
     return 1;
 }
 
+/* Remove a 2 MiB huge-page leaf at PD level. Returns 1 if cleared. */
+int vmm_unmap_2m(u64 root, u64 vaddr) {
+    u64 e;
+    volatile u64 *pml4 = table_at(root);
+    e = pml4[pml4_idx(vaddr)];
+    if (!(e & VMM_PRESENT)) return 0;
+
+    volatile u64 *pdpt = table_at(entry_addr(e));
+    e = pdpt[pdpt_idx(vaddr)];
+    if (!(e & VMM_PRESENT) || (e & VMM_HUGE)) return 0;
+
+    volatile u64 *pd = table_at(entry_addr(e));
+    u32 i = pd_idx(vaddr);
+    if (!(pd[i] & VMM_PRESENT) || !(pd[i] & VMM_HUGE)) return 0;
+    pd[i] = 0;
+    invlpg_page(vaddr);
+    return 1;
+}
+
 /* Grow the HHDM direct map with 2 MiB pages over a physical RAM interval.
  * Called by the PMM once the first-gigabyte buddy is online; allocates the
  * extra PDPT/PD frames from that buddy. The interval is expanded to full

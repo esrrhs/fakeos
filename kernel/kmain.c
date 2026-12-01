@@ -49,6 +49,8 @@ extern void tsc_calibrate(void);
 extern void tsc_vdso_init(void);
 extern types.uint64_t tsc_vdso_phys(void);
 extern types.uint64_t (*as_vdso_phys_hook)(void);
+extern types.uint32_t (*as_oom_kill_hook)(types.uint32_t);
+extern types.uint32_t sched_oom_kill(types.uint32_t);
 
 extern void sched_wait_cancel_selftest(void);
 extern void slab_concurrent_selftest(void);
@@ -157,6 +159,7 @@ void kmain(types.uint64_t magic, types.uint64_t mbi_addr) {
      * mutations route TLB shootdowns through the scheduler's IPI path. */
     mem.kmalloc_cpu_hook = &smp_cpuid;
     as_shootdown_hook = &sched_tlb_shootdown_hook;
+    mem.as_oom_kill_hook = &sched_oom_kill;
     /* High-resolution TSC clock + shared vDSO-lite clock page (mapped into
      * every address space at a fixed VA by as_init's attach). */
     tsc_calibrate();

@@ -27,8 +27,11 @@ extern void spin_lock(volatile u32 *lock);
 extern void spin_unlock(volatile u32 *lock);
 static volatile u32 pmm_lock;
 
+/* Optional CPU->NUMA node hook installed by the scheduler/SMP layer. */
+u32 (*pmm_cpu_node_hook)(void) = 0;
+
 /* ---------------------------------------------------------------------------
- * Constants
+ * Constants: multi-node NUMA buddy + sparse dynamic frame metadata + hotplug
  * ------------------------------------------------------------------------- */
 
 static const u64 HHDM_BASE      = 0xFFFF800000000000ULL;
@@ -36,39 +39,64 @@ static const u64 KERNEL_VMA     = 0xFFFFFFFF80000000ULL;
 static const u64 PAGE_SIZE      = 4096;
 static const u64 KERNEL_LMA     = 0x00100000;     /* Kernel loads at 1 MiB   */
 static const u64 BOOT_WINDOW    = 0x40000000;     /* Static HHDM covers 1 GiB */
-static const u64 MAX_PHYS       = 0x100000000ULL; /* Managed RAM ceiling: 4 GiB */
+static const u64 BASE_PHYS_LIMIT = 0x100000000ULL; /* Static metadata: 4 GiB */
+static const u64 MAX_PHYS       = 0x1000000000ULL; /* Sparse hotplug: 64 GiB */
 
-/* Buddy geometry: orders 0..12 => blocks of 4 KiB .. 16 MiB (4096 frames). */
+/* Buddy geometry: orders 0..12 => blocks of 4 KiB .. 16 MiB (4096 frames).
+ * Sparse sections: 256 sections of 256 MiB (65536 frames) = 64 GiB ceiling. */
 enum {
-    MAX_ORDER     = 12,
-    MAX_FRAMES    = 1048576,          /* 4 GiB / 4 KiB */
-    NIL           = 0xFFFFFFFF,
-    ST_RESERVED   = 0xFF,             /* Hole, BIOS/device range or in use   */
-    ST_AVAIL      = 0xFC,             /* RAM available, not yet handed to    */
-                                      /* the buddy allocator                 */
-    ST_INTERIOR   = 0xFD,             /* Non-head frame of a free block      */
-    ST_ALLOCATED  = 0xFE,             /* Head frame of an allocated block    */
-    MAX_REGIONS   = 32
+    MAX_ORDER        = 12,
+    MAX_FRAMES       = 1048576,          /* Static first 4 GiB (sections 0..15) */
+    SECTION_SHIFT    = 16,               /* 65536 frames = 256 MiB per section  */
+    SECTION_FRAMES   = 65536,
+    BASE_SECTIONS    = 16,               /* 16 * 256 MiB = 4 GiB static         */
+    MAX_SECTIONS     = 256,              /* 256 * 256 MiB = 64 GiB dynamic      */
+    SEC_META_ORDER   = 5,                /* 32 pages = 128 KiB (state + node)   */
+    MAX_NUMA_NODES   = 8,
+    MAX_HOTPLUG_SEGS = 32,
+    NIL              = 0xFFFFFFFF,
+    ST_RESERVED      = 0xFF,             /* Hole, BIOS/device range or offline  */
+    ST_AVAIL         = 0xFC,             /* RAM available, not yet handed out   */
+    ST_INTERIOR      = 0xFD,             /* Non-head frame of a free block      */
+    ST_ALLOCATED     = 0xFE,             /* Head frame of an allocated block    */
+    MAX_REGIONS      = 32
 };
 
 /* ---------------------------------------------------------------------------
  * Allocator state
  * ------------------------------------------------------------------------- */
 
-/* One state byte per physical frame. A free block head stores its order
- * (0..MAX_ORDER); everything else uses one of the ST_* sentinels above. */
+/* Static metadata for [0, 4 GiB); higher physical sections allocate their
+ * 64 KiB state + 64 KiB node tables dynamically from already-online RAM. */
 static u8 frame_state[MAX_FRAMES];
+static u8 frame_node_base[MAX_FRAMES];
+static u8 *sec_state[MAX_SECTIONS];
+static u8 *sec_node[MAX_SECTIONS];
+static u64 sec_meta_phys[MAX_SECTIONS];
 
-/* Free list head per order (PFN, NIL when empty). Lists are kept sorted by
- * address in ascending order so allocation always returns the lowest fit,
- * and merge behaviour is deterministic. The singly-linked "next PFN" of a
- * free block is stored in the first 4 bytes of the free frame itself,
- * reached through the HHDM direct map. */
+/* Per-NUMA-node free list heads per order (PFN, NIL when empty), plus node 0
+ * alias `free_head` so single-node paths and diagnostics stay direct. */
+static u32 node_free_head[MAX_NUMA_NODES][MAX_ORDER + 1];
 static u32 free_head[MAX_ORDER + 1];
+
+static u64 node_managed[MAX_NUMA_NODES];
+static u64 node_free[MAX_NUMA_NODES];
+static u64 node_base_pa[MAX_NUMA_NODES];
+static u64 node_end_pa[MAX_NUMA_NODES];
+static u8  node_online[MAX_NUMA_NODES];
+static u8  numa_dist[MAX_NUMA_NODES][MAX_NUMA_NODES];
+static u32 numa_node_cnt = 1;
 
 static u64 managed_total;             /* Frames the allocator owns          */
 static u64 free_count;                /* Free frames across all orders      */
 static u32 highest_pfn;               /* One past highest tracked frame      */
+
+/* Runtime hotplug segment registry. */
+static u64 hp_base[MAX_HOTPLUG_SEGS];
+static u64 hp_len[MAX_HOTPLUG_SEGS];
+static u32 hp_node[MAX_HOTPLUG_SEGS];
+static u32 hp_online_flag[MAX_HOTPLUG_SEGS];
+static u32 hp_count;
 
 /* Multiboot memory map snapshot (for diagnostics). */
 static u64 region_base[MAX_REGIONS];
@@ -105,14 +133,138 @@ u64 pmm_phys_to_virt(u64 paddr) {
 }
 
 /* ---------------------------------------------------------------------------
- * Address-ordered intrusive free lists
+ * Sparse section metadata helpers
  * ------------------------------------------------------------------------- */
 
-static void list_insert_sorted(u32 order, u32 pfn) {
-    u32 head = free_head[order];
+static void sync_node0_heads(void) {
+    u32 o;
+    for (o = 0; o <= MAX_ORDER; o++) {
+        free_head[o] = node_free_head[0][o];
+    }
+}
+
+static void bind_base_sections_if_needed(void) {
+    u32 s;
+    if (sec_state[0] != 0) {
+        return;
+    }
+    for (s = 0; s < BASE_SECTIONS; s++) {
+        sec_state[s] = &frame_state[s * SECTION_FRAMES];
+        sec_node[s] = &frame_node_base[s * SECTION_FRAMES];
+    }
+    if (!node_online[0]) {
+        u32 a;
+        u32 b;
+        node_online[0] = 1;
+        numa_node_cnt = 1;
+        for (a = 0; a < MAX_NUMA_NODES; a++) {
+            for (b = 0; b < MAX_NUMA_NODES; b++) {
+                numa_dist[a][b] = (u8)(a == b ? 10 : 20);
+            }
+        }
+    }
+}
+
+static int pfn_meta_present(u32 pfn) {
+    u32 sec = pfn >> SECTION_SHIFT;
+    bind_base_sections_if_needed();
+    if (sec >= MAX_SECTIONS) {
+        return 0;
+    }
+    return sec_state[sec] != 0;
+}
+
+static u8 pfn_get_state(u32 pfn) {
+    u32 sec = pfn >> SECTION_SHIFT;
+    bind_base_sections_if_needed();
+    if (sec >= MAX_SECTIONS || sec_state[sec] == 0) {
+        return ST_RESERVED;
+    }
+    return sec_state[sec][pfn & (SECTION_FRAMES - 1)];
+}
+
+static void pfn_set_state(u32 pfn, u8 st) {
+    u32 sec = pfn >> SECTION_SHIFT;
+    bind_base_sections_if_needed();
+    if (sec >= MAX_SECTIONS || sec_state[sec] == 0) {
+        return;
+    }
+    sec_state[sec][pfn & (SECTION_FRAMES - 1)] = st;
+}
+
+static u32 pfn_get_node(u32 pfn) {
+    u32 sec = pfn >> SECTION_SHIFT;
+    u32 n;
+    bind_base_sections_if_needed();
+    if (sec >= MAX_SECTIONS || sec_node[sec] == 0) {
+        return 0;
+    }
+    n = (u32)sec_node[sec][pfn & (SECTION_FRAMES - 1)];
+    return n < MAX_NUMA_NODES ? n : 0;
+}
+
+static void pfn_set_node(u32 pfn, u32 node) {
+    u32 sec = pfn >> SECTION_SHIFT;
+    bind_base_sections_if_needed();
+    if (sec >= MAX_SECTIONS || sec_node[sec] == 0) {
+        return;
+    }
+    sec_node[sec][pfn & (SECTION_FRAMES - 1)] =
+        (u8)(node < MAX_NUMA_NODES ? node : 0);
+}
+
+static u64 pmm_alloc_pages_node_unlocked(u32 order, u32 pref_node);
+
+/* Ensure sparse metadata exists for section `sec` (requires pmm_lock). */
+static int ensure_section_locked(u32 sec, u32 default_node) {
+    u64 meta_pa;
+    u8 *base;
+    u32 i;
+    bind_base_sections_if_needed();
+    if (sec >= MAX_SECTIONS) {
+        return 0;
+    }
+    if (sec_state[sec] != 0) {
+        return 1;
+    }
+    meta_pa = pmm_alloc_pages_node_unlocked(SEC_META_ORDER, 0);
+    if (meta_pa == 0) {
+        return 0;
+    }
+    base = (u8 *)phys32(meta_pa);
+    sec_meta_phys[sec] = meta_pa;
+    sec_state[sec] = base;
+    sec_node[sec] = base + SECTION_FRAMES;
+    for (i = 0; i < SECTION_FRAMES; i++) {
+        sec_state[sec][i] = ST_RESERVED;
+        sec_node[sec][i] = (u8)(default_node < MAX_NUMA_NODES ? default_node : 0);
+    }
+    return 1;
+}
+
+/* ---------------------------------------------------------------------------
+ * Address-ordered intrusive per-node free lists
+ * ------------------------------------------------------------------------- */
+
+static u32 node_head_get(u32 node, u32 order) {
+    if (node == 0 && node_free_head[0][order] != free_head[order]) {
+        node_free_head[0][order] = free_head[order];
+    }
+    return node_free_head[node][order];
+}
+
+static void node_head_set(u32 node, u32 order, u32 pfn) {
+    node_free_head[node][order] = pfn;
+    if (node == 0) {
+        free_head[order] = pfn;
+    }
+}
+
+static void list_insert_sorted_node(u32 node, u32 order, u32 pfn) {
+    u32 head = node_head_get(node, order);
     if (head == NIL || pfn < head) {
         list_set_next(pfn, head);
-        free_head[order] = pfn;
+        node_head_set(node, order, pfn);
         return;
     }
     u32 cur = head;
@@ -127,11 +279,10 @@ static void list_insert_sorted(u32 order, u32 pfn) {
     }
 }
 
-/* Remove a known block head from an order list. */
-static void list_remove(u32 order, u32 pfn) {
-    u32 cur = free_head[order];
+static void list_remove_node(u32 node, u32 order, u32 pfn) {
+    u32 cur = node_head_get(node, order);
     if (cur == pfn) {
-        free_head[order] = list_next(cur);
+        node_head_set(node, order, list_next(cur));
         return;
     }
     while (cur != NIL) {
@@ -144,23 +295,70 @@ static void list_remove(u32 order, u32 pfn) {
     }
 }
 
-/* Pop the lowest-address block of the given order. */
-static u32 list_pop(u32 order) {
-    u32 pfn = free_head[order];
+static u32 list_pop_node(u32 node, u32 order) {
+    u32 pfn = node_head_get(node, order);
     if (pfn != NIL) {
-        free_head[order] = list_next(pfn);
+        node_head_set(node, order, list_next(pfn));
     }
     return pfn;
+}
+
+/* Legacy helpers acting on node 0 for existing unit-test harnesses. */
+static void list_insert_sorted(u32 order, u32 pfn) {
+    list_insert_sorted_node(pfn_get_node(pfn), order, pfn);
+}
+
+static void list_remove(u32 order, u32 pfn) {
+    list_remove_node(pfn_get_node(pfn), order, pfn);
+}
+
+static u32 list_pop(u32 order) {
+    return list_pop_node(0, order);
+}
+
+/* ---------------------------------------------------------------------------
+ * NUMA topology lookup
+ * ------------------------------------------------------------------------- */
+
+static u32 lookup_node_for_pa(u64 paddr) {
+    u32 n;
+    for (n = 0; n < MAX_NUMA_NODES; n++) {
+        if (node_online[n] && node_end_pa[n] > node_base_pa[n]
+            && paddr >= node_base_pa[n] && paddr < node_end_pa[n]) {
+            return n;
+        }
+    }
+    return 0;
+}
+
+static u32 current_preferred_node(void) {
+    u32 n = 0;
+    if (pmm_cpu_node_hook != 0) {
+        n = pmm_cpu_node_hook();
+    }
+    if (n >= MAX_NUMA_NODES || !node_online[n]) {
+        return 0;
+    }
+    return n;
 }
 
 /* ---------------------------------------------------------------------------
  * Buddy core
  * ------------------------------------------------------------------------- */
 
-/* Hand one naturally-aligned contiguous run [start,end) to the allocator,
- * breaking it into the largest buddy blocks that fit alignment and length. */
-static void add_run(u32 start, u32 end) {
+static void add_run_node(u32 start, u32 end, u32 node) {
     u32 pfn = start;
+    if (node >= MAX_NUMA_NODES) node = 0;
+    bind_base_sections_if_needed();
+    if (!node_online[node]) {
+        node_online[node] = 1;
+        if (node + 1 > numa_node_cnt) {
+            numa_node_cnt = node + 1;
+        }
+    }
+    if (end > highest_pfn) {
+        highest_pfn = end;
+    }
     while (pfn < end) {
         u32 remaining = end - pfn;
         u32 order = 0;
@@ -172,47 +370,145 @@ static void add_run(u32 start, u32 end) {
             order = o;
         }
         u32 block = (u32)1 << order;
-        frame_state[pfn] = (u8)order;
+        pfn_set_state(pfn, (u8)order);
+        pfn_set_node(pfn, node);
         u32 k;
         for (k = 1; k < block; k++) {
-            frame_state[pfn + k] = ST_INTERIOR;
+            pfn_set_state(pfn + k, ST_INTERIOR);
+            pfn_set_node(pfn + k, node);
         }
-        list_insert_sorted(order, pfn);
+        list_insert_sorted_node(node, order, pfn);
         managed_total += block;
         free_count += block;
+        node_managed[node] += block;
+        node_free[node] += block;
         pfn += block;
     }
 }
 
-static u64 pmm_alloc_pages_unlocked(u32 order) {
-    if (order > MAX_ORDER) {
-        return 0;
+/* Hand one naturally-aligned contiguous run [start,end) to node 0 (or the
+ * configured NUMA range covering `start`). */
+static void add_run(u32 start, u32 end) {
+    u32 pfn = start;
+    bind_base_sections_if_needed();
+    /* Sync test harnesses that clear free_head[] / counters directly. */
+    if (managed_total == 0 && free_count == 0) {
+        u32 n;
+        u32 o;
+        for (n = 0; n < MAX_NUMA_NODES; n++) {
+            node_managed[n] = 0;
+            node_free[n] = 0;
+            if (n == 0) {
+                for (o = 0; o <= MAX_ORDER; o++) {
+                    node_free_head[0][o] = free_head[o];
+                }
+            } else {
+                for (o = 0; o <= MAX_ORDER; o++) {
+                    node_free_head[n][o] = NIL;
+                }
+            }
+        }
     }
+    while (pfn < end) {
+        u32 node = lookup_node_for_pa((u64)pfn * PAGE_SIZE);
+        u32 run_end = end;
+        if (node_online[node] && node_end_pa[node] > node_base_pa[node]) {
+            u32 lim = (u32)(node_end_pa[node] / PAGE_SIZE);
+            if (lim > pfn && lim < run_end) {
+                run_end = lim;
+            }
+        }
+        add_run_node(pfn, run_end, node);
+        pfn = run_end;
+    }
+}
+
+static u64 alloc_from_single_node_unlocked(u32 node, u32 order) {
     u32 fit = order;
-    while (fit <= MAX_ORDER && free_head[fit] == NIL) {
+    while (fit <= MAX_ORDER && node_head_get(node, fit) == NIL) {
         fit++;
     }
     if (fit > MAX_ORDER) {
-        return 0;                    /* Out of physical memory */
+        return 0;
     }
 
-    u32 pfn = list_pop(fit);
-
-    /* Split down until the block matches the requested order. The right
-     * buddy is returned to the (lower) order's address-sorted list; those
-     * frames stay free, so only the delivered 2^order block is charged at
-     * the end (charging the popped 2^fit here would double-count the
-     * re-inserted buddies). */
+    u32 pfn = list_pop_node(node, fit);
     while (fit > order) {
         fit--;
         u32 buddy = pfn + ((u32)1 << fit);
-        frame_state[buddy] = (u8)fit;
-        list_insert_sorted(fit, buddy);
+        pfn_set_state(buddy, (u8)fit);
+        pfn_set_node(buddy, node);
+        list_insert_sorted_node(node, fit, buddy);
     }
 
     free_count -= (u64)1 << order;
-    frame_state[pfn] = ST_ALLOCATED;
+    if (node_free[node] >= ((u64)1 << order)) {
+        node_free[node] -= (u64)1 << order;
+    } else {
+        node_free[node] = 0;
+    }
+    pfn_set_state(pfn, ST_ALLOCATED);
     return (u64)pfn * PAGE_SIZE;
+}
+
+/* Allocate on `pref_node` first, then fall back across online nodes in
+ * ascending NUMA distance order (ties broken by lower node ID). */
+static u64 pmm_alloc_pages_node_unlocked(u32 order, u32 pref_node) {
+    u32 tried = 0;
+    u64 pa;
+    bind_base_sections_if_needed();
+    if (order > MAX_ORDER) {
+        return 0;
+    }
+    if (pref_node >= MAX_NUMA_NODES || !node_online[pref_node]) {
+        pref_node = 0;
+    }
+    pa = alloc_from_single_node_unlocked(pref_node, order);
+    if (pa != 0) {
+        return pa;
+    }
+    tried |= (1u << pref_node);
+
+    for (;;) {
+        u32 best = MAX_NUMA_NODES;
+        u32 best_d = 0xFFFFFFFFu;
+        u32 n;
+        for (n = 0; n < MAX_NUMA_NODES; n++) {
+            if ((tried & (1u << n)) != 0 || !node_online[n]) {
+                continue;
+            }
+            if ((u32)numa_dist[pref_node][n] < best_d) {
+                best_d = (u32)numa_dist[pref_node][n];
+                best = n;
+            }
+        }
+        if (best >= MAX_NUMA_NODES) {
+            return 0;
+        }
+        tried |= (1u << best);
+        pa = alloc_from_single_node_unlocked(best, order);
+        if (pa != 0) {
+            return pa;
+        }
+    }
+}
+
+static u64 pmm_alloc_pages_unlocked(u32 order) {
+    return pmm_alloc_pages_node_unlocked(order, current_preferred_node());
+}
+
+u64 pmm_alloc_pages_node(u32 order, u32 node) {
+    u64 flags = cpu_irq_save();
+    u64 result;
+    spin_lock(&pmm_lock);
+    result = pmm_alloc_pages_node_unlocked(order, node);
+    spin_unlock(&pmm_lock);
+    cpu_irq_restore(flags);
+    return result;
+}
+
+u64 pmm_alloc_page_node(u32 node) {
+    return pmm_alloc_pages_node(0, node);
 }
 
 u64 pmm_alloc_pages(u32 order) {
@@ -225,14 +521,13 @@ u64 pmm_alloc_pages(u32 order) {
     return result;
 }
 
-
 static volatile u32 pmm_trace;
 u64 pmm_alloc_page(void) {
     return pmm_alloc_pages(0);
 }
 
 static int block_is_free_head(u32 pfn) {
-    u8 st = frame_state[pfn];
+    u8 st = pfn_get_state(pfn);
     return st <= MAX_ORDER;
 }
 
@@ -240,38 +535,43 @@ static void pmm_free_pages_unlocked(u64 paddr, u32 order) {
     if (order > MAX_ORDER) {
         return;
     }
+    if (paddr >= MAX_PHYS) {
+        return;
+    }
     u32 pfn = (u32)(paddr / PAGE_SIZE);
-    if (pfn >= MAX_FRAMES) {
+    if (!pfn_meta_present(pfn)) {
         return;
     }
     /* Only a currently allocated block head may be released. Interior frames
      * and double frees are rejected to keep the free-set invariant. */
-    if (frame_state[pfn] != ST_ALLOCATED) {
+    if (pfn_get_state(pfn) != ST_ALLOCATED) {
         return;
     }
 
-    frame_state[pfn] = (u8)order;
+    u32 node = pfn_get_node(pfn);
+    pfn_set_state(pfn, (u8)order);
     free_count += (u64)1 << order;
+    node_free[node] += (u64)1 << order;
 
-    /* Merge with an identically-sized free buddy while possible. */
+    /* Merge with an identically-sized free buddy ON THE SAME NUMA NODE. */
     while (order < MAX_ORDER) {
         u32 buddy = pfn ^ ((u32)1 << order);
         u32 span = (u32)1 << (order + 1);
-        if (buddy >= highest_pfn) break;               /* Outside tracked RAM */
-        if (frame_state[buddy] != (u8)order) break;   /* Buddy not free here  */
-        /* Either half can be freed last. Check the pair's lower base,
-         * not the just-freed head (which may be the upper buddy). */
+        if (buddy >= highest_pfn) break;
+        if (!pfn_meta_present(buddy)) break;
+        if (pfn_get_node(buddy) != node) break;
+        if (pfn_get_state(buddy) != (u8)order) break;
         u32 base = buddy < pfn ? buddy : pfn;
         if ((base & (span - 1)) != 0) break;
 
-        list_remove(order, buddy);
-        frame_state[base + ((u32)1 << order)] = ST_INTERIOR;
+        list_remove_node(node, order, buddy);
+        pfn_set_state(base + ((u32)1 << order), ST_INTERIOR);
         pfn = base;
         order++;
-        frame_state[pfn] = (u8)order;
+        pfn_set_state(pfn, (u8)order);
     }
 
-    list_insert_sorted(order, pfn);
+    list_insert_sorted_node(node, order, pfn);
 }
 
 void pmm_free_pages(u64 paddr, u32 order) {
@@ -282,9 +582,341 @@ void pmm_free_pages(u64 paddr, u32 order) {
     cpu_irq_restore(flags);
 }
 
-
 void pmm_free_page(u64 paddr) {
     pmm_free_pages(paddr, 0);
+}
+
+/* ---------------------------------------------------------------------------
+ * NUMA configuration & runtime physical memory hotplug (online / offline)
+ * ------------------------------------------------------------------------- */
+
+int pmm_numa_register_node(u32 node, u64 base_pa, u64 len) {
+    u64 flags;
+    if (node >= MAX_NUMA_NODES || len == 0) {
+        return 0;
+    }
+    if (base_pa + len < base_pa || base_pa + len > MAX_PHYS) {
+        return 0;
+    }
+    flags = cpu_irq_save();
+    spin_lock(&pmm_lock);
+    bind_base_sections_if_needed();
+    node_base_pa[node] = base_pa & ~(PAGE_SIZE - 1);
+    node_end_pa[node] = (base_pa + len) & ~(PAGE_SIZE - 1);
+    node_online[node] = 1;
+    if (node + 1 > numa_node_cnt) {
+        numa_node_cnt = node + 1;
+    }
+    /* Reassign any already-free blocks lying inside [node_base_pa, node_end_pa)
+     * from their previous node to `node`. */
+    {
+        u32 pfn0 = (u32)(node_base_pa[node] / PAGE_SIZE);
+        u32 pfn1 = (u32)(node_end_pa[node] / PAGE_SIZE);
+        u32 pfn = pfn0;
+        if (pfn1 > highest_pfn) pfn1 = highest_pfn;
+        while (pfn < pfn1) {
+            if (!pfn_meta_present(pfn)) {
+                pfn = ((pfn >> SECTION_SHIFT) + 1) << SECTION_SHIFT;
+                continue;
+            }
+            u8 st = pfn_get_state(pfn);
+            if (st <= MAX_ORDER) {
+                u32 blk = (u32)1 << st;
+                u32 old_node = pfn_get_node(pfn);
+                if (old_node != node && pfn + blk <= pfn1) {
+                    u32 k;
+                    list_remove_node(old_node, st, pfn);
+                    if (node_managed[old_node] >= blk) node_managed[old_node] -= blk;
+                    if (node_free[old_node] >= blk) node_free[old_node] -= blk;
+                    for (k = 0; k < blk; k++) {
+                        pfn_set_node(pfn + k, node);
+                    }
+                    node_managed[node] += blk;
+                    node_free[node] += blk;
+                    list_insert_sorted_node(node, st, pfn);
+                }
+                pfn += blk;
+                continue;
+            }
+            pfn++;
+        }
+    }
+    spin_unlock(&pmm_lock);
+    cpu_irq_restore(flags);
+    return 1;
+}
+
+void pmm_numa_set_distance(u32 src_node, u32 dst_node, u32 dist) {
+    u64 flags;
+    if (src_node >= MAX_NUMA_NODES || dst_node >= MAX_NUMA_NODES) {
+        return;
+    }
+    if (dist == 0) dist = 10;
+    if (dist > 255) dist = 255;
+    flags = cpu_irq_save();
+    spin_lock(&pmm_lock);
+    bind_base_sections_if_needed();
+    numa_dist[src_node][dst_node] = (u8)dist;
+    spin_unlock(&pmm_lock);
+    cpu_irq_restore(flags);
+}
+
+u32 pmm_numa_distance(u32 src_node, u32 dst_node) {
+    bind_base_sections_if_needed();
+    if (src_node >= MAX_NUMA_NODES || dst_node >= MAX_NUMA_NODES) {
+        return 255;
+    }
+    return (u32)numa_dist[src_node][dst_node];
+}
+
+u32 pmm_numa_node_count(void) {
+    bind_base_sections_if_needed();
+    return numa_node_cnt;
+}
+
+u64 pmm_numa_free_pages(u32 node) {
+    if (node >= MAX_NUMA_NODES) return 0;
+    return node_free[node];
+}
+
+u64 pmm_numa_total_pages(u32 node) {
+    if (node >= MAX_NUMA_NODES) return 0;
+    return node_managed[node];
+}
+
+u32 pmm_page_node(u64 paddr) {
+    if (paddr >= MAX_PHYS) return 0;
+    return pfn_get_node((u32)(paddr / PAGE_SIZE));
+}
+
+/* Split any free block that starts strictly before `target_pfn` and covers it,
+ * or starts at `target_pfn` and extends beyond `limit_end`, so `[pfn0, pfn1)`
+ * becomes an exact set of self-contained free blocks. Requires pmm_lock. */
+static int isolate_boundary_locked(u32 boundary_pfn) {
+    u32 o;
+    for (o = MAX_ORDER; o > 0; o--) {
+        u32 block = (u32)1 << o;
+        u32 base = boundary_pfn & ~(block - 1);
+        if (base == boundary_pfn) {
+            continue;
+        }
+        if (!pfn_meta_present(base)) {
+            continue;
+        }
+        if (pfn_get_state(base) == (u8)o) {
+            u32 node = pfn_get_node(base);
+            u32 half = (u32)1 << (o - 1);
+            u32 right = base + half;
+            list_remove_node(node, o, base);
+            pfn_set_state(base, (u8)(o - 1));
+            pfn_set_state(right, (u8)(o - 1));
+            list_insert_sorted_node(node, o - 1, base);
+            list_insert_sorted_node(node, o - 1, right);
+        }
+    }
+    return 1;
+}
+
+/* Bring physical RAM range [base_pa, base_pa + len) online on `node`.
+ * Extends the HHDM direct map when above BOOT_WINDOW, allocates sparse section
+ * metadata when above 4 GiB, verifies no frame in the range is already online,
+ * and hands the pages to the node's buddy lists. Returns 1 on success. */
+int pmm_hotplug_add(u64 base_pa, u64 len, u32 node) {
+    u64 start;
+    u64 end;
+    u32 pfn0;
+    u32 pfn1;
+    u32 sec0;
+    u32 sec1;
+    u32 s;
+    u32 pfn;
+    u64 flags;
+
+    if (node >= MAX_NUMA_NODES || len < PAGE_SIZE) {
+        return 0;
+    }
+    start = (base_pa + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    if (base_pa + len < base_pa) {
+        return 0;
+    }
+    end = (base_pa + len) & ~(PAGE_SIZE - 1);
+    if (end <= start || end > MAX_PHYS || start < KERNEL_LMA) {
+        return 0;
+    }
+    if (end > BOOT_WINDOW) {
+        u64 ext_lo = start < BOOT_WINDOW ? BOOT_WINDOW : start;
+        u64 root = vmm_kernel_root();
+        if (root != 0) {
+            vmm_hhdm_extend(root, ext_lo, end);
+        }
+    }
+
+    pfn0 = (u32)(start / PAGE_SIZE);
+    pfn1 = (u32)(end / PAGE_SIZE);
+    sec0 = pfn0 >> SECTION_SHIFT;
+    sec1 = (pfn1 - 1) >> SECTION_SHIFT;
+
+    flags = cpu_irq_save();
+    spin_lock(&pmm_lock);
+    bind_base_sections_if_needed();
+
+    for (s = sec0; s <= sec1; s++) {
+        if (!ensure_section_locked(s, node)) {
+            spin_unlock(&pmm_lock);
+            cpu_irq_restore(flags);
+            return 0;
+        }
+    }
+    /* Reject overlapping already-online/allocated frames. */
+    for (pfn = pfn0; pfn < pfn1; pfn++) {
+        if (pfn_get_state(pfn) != ST_RESERVED) {
+            spin_unlock(&pmm_lock);
+            cpu_irq_restore(flags);
+            return 0;
+        }
+    }
+
+    add_run_node(pfn0, pfn1, node);
+
+    /* Record in hotplug registry (reuse matching offline slot if present). */
+    {
+        u32 idx = MAX_HOTPLUG_SEGS;
+        u32 i;
+        for (i = 0; i < hp_count; i++) {
+            if (!hp_online_flag[i] && hp_base[i] == start && hp_len[i] == end - start) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx == MAX_HOTPLUG_SEGS && hp_count < MAX_HOTPLUG_SEGS) {
+            idx = hp_count++;
+        }
+        if (idx < MAX_HOTPLUG_SEGS) {
+            hp_base[idx] = start;
+            hp_len[idx] = end - start;
+            hp_node[idx] = node;
+            hp_online_flag[idx] = 1;
+        }
+    }
+
+    spin_unlock(&pmm_lock);
+    cpu_irq_restore(flags);
+    return 1;
+}
+
+/* Take physical RAM range [base_pa, base_pa + len) offline.
+ * Fails atomically (leaving all buddy lists intact) if ANY page in the range
+ * is currently allocated or reserved. Otherwise isolates buddy boundaries,
+ * unlinks every free block inside the range, marks frames ST_RESERVED, and
+ * decrements total/free counters. Returns 1 on success, 0 if busy/invalid. */
+int pmm_hotplug_remove(u64 base_pa, u64 len) {
+    u64 start;
+    u64 end;
+    u32 pfn0;
+    u32 pfn1;
+    u32 pfn;
+    u64 flags;
+
+    if (len < PAGE_SIZE || base_pa + len < base_pa) {
+        return 0;
+    }
+    start = (base_pa + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    end = (base_pa + len) & ~(PAGE_SIZE - 1);
+    if (end <= start || end > MAX_PHYS) {
+        return 0;
+    }
+    pfn0 = (u32)(start / PAGE_SIZE);
+    pfn1 = (u32)(end / PAGE_SIZE);
+
+    flags = cpu_irq_save();
+    spin_lock(&pmm_lock);
+    bind_base_sections_if_needed();
+
+    if (pfn1 > highest_pfn) {
+        spin_unlock(&pmm_lock);
+        cpu_irq_restore(flags);
+        return 0;
+    }
+
+    /* Split any free buddy block straddling pfn0 or pfn1 first; splitting
+     * preserves free_count and keeps every page free if we abort below. */
+    isolate_boundary_locked(pfn0);
+    isolate_boundary_locked(pfn1);
+
+    /* Validate every frame in [pfn0, pfn1) belongs to a free buddy block
+     * wholly contained inside [pfn0, pfn1). */
+    pfn = pfn0;
+    while (pfn < pfn1) {
+        if (!pfn_meta_present(pfn)) {
+            spin_unlock(&pmm_lock);
+            cpu_irq_restore(flags);
+            return 0;
+        }
+        u8 st = pfn_get_state(pfn);
+        if (st > MAX_ORDER) {
+            /* ST_ALLOCATED, ST_RESERVED, or unexpected ST_INTERIOR */
+            spin_unlock(&pmm_lock);
+            cpu_irq_restore(flags);
+            return 0;
+        }
+        u32 blk = (u32)1 << st;
+        if (pfn + blk > pfn1) {
+            spin_unlock(&pmm_lock);
+            cpu_irq_restore(flags);
+            return 0;
+        }
+        pfn += blk;
+    }
+
+    /* Commit offline: remove every free block and mark frames ST_RESERVED. */
+    pfn = pfn0;
+    while (pfn < pfn1) {
+        u8 st = pfn_get_state(pfn);
+        u32 blk = (u32)1 << st;
+        u32 node = pfn_get_node(pfn);
+        u32 k;
+        list_remove_node(node, st, pfn);
+        for (k = 0; k < blk; k++) {
+            pfn_set_state(pfn + k, ST_RESERVED);
+        }
+        if (managed_total >= blk) managed_total -= blk;
+        if (free_count >= blk) free_count -= blk;
+        if (node_managed[node] >= blk) node_managed[node] -= blk;
+        if (node_free[node] >= blk) node_free[node] -= blk;
+        pfn += blk;
+    }
+
+    {
+        u32 i;
+        for (i = 0; i < hp_count; i++) {
+            if (hp_online_flag[i] && hp_base[i] == start && hp_len[i] == end - start) {
+                hp_online_flag[i] = 0;
+            }
+        }
+    }
+
+    spin_unlock(&pmm_lock);
+    cpu_irq_restore(flags);
+    return 1;
+}
+
+u32 pmm_hotplug_segment_count(void) {
+    return hp_count;
+}
+
+u32 pmm_hotplug_segment_online(u32 idx) {
+    if (idx >= hp_count) return 0;
+    return hp_online_flag[idx];
+}
+
+u32 pmm_section_online(u32 sec) {
+    bind_base_sections_if_needed();
+    if (sec >= MAX_SECTIONS) return 0;
+    return sec_state[sec] != 0 ? 1 : 0;
+}
+
+u32 pmm_tracked_pfns(void) {
+    return highest_pfn;
 }
 
 /* ---------------------------------------------------------------------------
@@ -334,8 +966,8 @@ static void parse_mb1(u64 mbi_paddr) {
  * ------------------------------------------------------------------------- */
 
 static void mark_range_available(u64 start, u64 end) {
-    if (start >= MAX_PHYS) return;
-    if (end > MAX_PHYS) end = MAX_PHYS;
+    if (start >= BASE_PHYS_LIMIT) return;
+    if (end > BASE_PHYS_LIMIT) end = BASE_PHYS_LIMIT;
     u32 pfn0 = (u32)(start / PAGE_SIZE);
     u32 pfn1 = (u32)(end / PAGE_SIZE);
     if (pfn0 > highest_pfn) highest_pfn = pfn0;
@@ -347,8 +979,8 @@ static void mark_range_available(u64 start, u64 end) {
 }
 
 static void mark_range_reserved(u64 start, u64 end) {
-    if (start >= MAX_PHYS) return;
-    if (end > MAX_PHYS) end = MAX_PHYS;
+    if (start >= BASE_PHYS_LIMIT) return;
+    if (end > BASE_PHYS_LIMIT) end = BASE_PHYS_LIMIT;
     u32 pfn0 = (u32)(start / PAGE_SIZE);
     u32 pfn1 = (u32)(end / PAGE_SIZE);
     u32 pfn;
@@ -375,23 +1007,42 @@ static void buddy_consume(u32 lo_pfn, u32 hi_pfn) {
 
 void pmm_init(u64 mbi_paddr) {
     u32 i;
-    u32 order;
+    u32 n;
 
     managed_total = 0;
     free_count = 0;
     highest_pfn = 0;
     region_count = 0;
-    for (i = 0; i <= MAX_ORDER; i++) {
-        free_head[i] = NIL;
+    hp_count = 0;
+    numa_node_cnt = 1;
+
+    for (i = 0; i < MAX_SECTIONS; i++) {
+        sec_state[i] = 0;
+        sec_node[i] = 0;
+        sec_meta_phys[i] = 0;
     }
+    bind_base_sections_if_needed();
+
+    for (n = 0; n < MAX_NUMA_NODES; n++) {
+        node_managed[n] = 0;
+        node_free[n] = 0;
+        node_base_pa[n] = 0;
+        node_end_pa[n] = 0;
+        node_online[n] = (u8)(n == 0 ? 1 : 0);
+        for (i = 0; i <= MAX_ORDER; i++) {
+            node_free_head[n][i] = NIL;
+        }
+    }
+    sync_node0_heads();
     for (i = 0; i < MAX_FRAMES; i++) {
         frame_state[i] = ST_RESERVED;
+        frame_node_base[i] = 0;
     }
 
     parse_mb1(mbi_paddr);
 
-    /* Pass 1: every type-1 (available RAM) region becomes AVAIL, clipped to
-     * the 4 GiB manager ceiling. */
+    /* Pass 1: every type-1 (available RAM) region inside [0, 4 GiB) becomes
+     * AVAIL; RAM above 4 GiB is brought online below via sparse hotplug. */
     for (i = 0; i < region_count; i++) {
         if (region_type[i] == 1) {
             mark_range_available(region_base[i],
@@ -399,11 +1050,7 @@ void pmm_init(u64 mbi_paddr) {
         }
     }
 
-    /* Pass 2: carve out ranges the allocator must never hand out.
-     *  - the first 1 MiB (BIOS data, IVT, VGA buffer, Multiboot info);
-     *  - the whole kernel image (bootstrap tables + text/data/bss + PMM/VMM
-     *    metadata), from its 1 MiB load address through _kernel_end.
-     * Both live inside the first gigabyte. */
+    /* Pass 2: carve out BIOS/low-1MiB and the kernel image. */
     u64 kernel_phys_end = (u64)(&_kernel_end) - KERNEL_VMA;
     kernel_phys_end = (kernel_phys_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     mark_range_reserved(0, KERNEL_LMA);
@@ -415,9 +1062,7 @@ void pmm_init(u64 mbi_paddr) {
     if (highest_pfn < window_pfn) window_pfn = highest_pfn;
     buddy_consume(0, window_pfn);
 
-    /* Pass 3b: grow the HHDM direct map (2 MiB pages, page-table frames
-     * served by the just-built buddy) to cover all RAM above 1 GiB, then
-     * hand those frames to the buddy allocator as well. */
+    /* Pass 3b: extend HHDM and consume RAM in [1 GiB, 4 GiB). */
     if (highest_pfn > (u32)(BOOT_WINDOW / PAGE_SIZE)) {
         u64 root = vmm_kernel_root();
         for (i = 0; i < region_count; i++) {
@@ -426,7 +1071,7 @@ void pmm_init(u64 mbi_paddr) {
             u64 end = base + region_len[i];
             if (end <= BOOT_WINDOW) continue;
             if (base < BOOT_WINDOW) base = BOOT_WINDOW;
-            if (end > MAX_PHYS) end = MAX_PHYS;
+            if (end > BASE_PHYS_LIMIT) end = BASE_PHYS_LIMIT;
             if (base < end) {
                 vmm_hhdm_extend(root, base, end);
             }
@@ -434,9 +1079,21 @@ void pmm_init(u64 mbi_paddr) {
         buddy_consume((u32)(BOOT_WINDOW / PAGE_SIZE), highest_pfn);
     }
 
-    /* Tear down the temporary identity mapping. All runtime accesses to
-     * physical memory now go through HHDM; the low canonical half is left
-     * entirely for future user space. */
+    /* Pass 3c: dynamically online any RAM above 4 GiB using sparse section
+     * metadata allocated from the already-online lower buddy. */
+    for (i = 0; i < region_count; i++) {
+        if (region_type[i] != 1) continue;
+        u64 base = region_base[i];
+        u64 end = base + region_len[i];
+        if (end <= BASE_PHYS_LIMIT) continue;
+        if (base < BASE_PHYS_LIMIT) base = BASE_PHYS_LIMIT;
+        if (end > MAX_PHYS) end = MAX_PHYS;
+        if (base < end) {
+            (void)pmm_hotplug_add(base, end - base, 0);
+        }
+    }
+
+    /* Tear down the temporary identity mapping. */
     u64 pml4_phys = (u64)(&boot_pml4[0]);
     *phys32(pml4_phys) = 0;
     tlb_flush();

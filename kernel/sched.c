@@ -133,6 +133,9 @@ struct tcb {
     u32 cfs_color;     /* 0=red, 1=black                                   */
     u32 cfs_on_rq;     /* 1 => linked in cfs_root[rq_cpu]                 */
     u32 tg;            /* task_group id (0 = root)                        */
+    u64 itimer_deadline_ns; /* ITIMER_REAL absolute monotonic ns; 0 = off */
+    u64 itimer_interval_ns; /* 0 = one-shot                                 */
+    s32 oom_score_adj;     /* OOM victim preference (higher => kill first)  */
 };
 
 /* Pointer-based operations are deliberate: current fakecc miscompiles
@@ -3789,6 +3792,8 @@ static void rq_tick_lock(void) {
     rq_lock_acquire(sched_cpu_index());
 }
 
+static void sched_fire_itimers(void);
+
 /* Called from the Local APIC timer ISR (vector 32) with interrupts off.
  * Per-CPU sharded: takes ONLY this CPU's rq_lock (no global sched_run_lock!). */
 void sched_tick(void) {
@@ -3798,6 +3803,7 @@ void sched_tick(void) {
     }
     if (sched_cpu_index() == sched_bsp_cpu) {
         clock_ticks++;
+        sched_fire_itimers();
         sched_expire_timers_tick();
     }
     rq_tick_lock();
@@ -4778,13 +4784,15 @@ void sched_reparent_children(u32 old_ppid,u32 new_ppid) {
 
 /* ---------------------------------------------------------------------------
  * Minimal POSIX-ish signals (default actions only).
- * SIGINT=2 SIGKILL=9 SIGTERM=15 SIGCHLD=17
+ * SIGINT=2 SIGKILL=9 SIGALRM=14 SIGTERM=15 SIGCHLD=17
  * SIGCONT=18 SIGSTOP=19 SIGTSTP=20 SIGTTIN=21 SIGTTOU=22
+ * SIGALRM's default action is terminate, same as SIGINT/SIGTERM.
  * ------------------------------------------------------------------------- */
 
 enum {
     SIGINT_N  = 2,
     SIGKILL_N = 9,
+    SIGALRM_N = 14,
     SIGTERM_N = 15,
     SIGCHLD_N = 17,
     SIGCONT_N = 18,
@@ -4795,6 +4803,59 @@ enum {
 };
 
 extern void proc_terminate(u64 code);
+
+/* BSP tick: a due ITIMER_REAL posts SIGALRM on that task and rearms.
+ * One-shot timers disarm. Sleepers are woken so the signal is observable. */
+static void sched_fire_itimers(void) {
+    u32 i;
+    u32 kick_mask = 0;
+    u64 now = sched_monotonic_ns();
+    runlock_lock();
+    for (i = 0; i < MAX_THREADS; i++) {
+        struct tcb *t = &threads[i];
+        u64 interval;
+        u64 next;
+        u32 guard;
+        if (t->state == TCB_FREE || t->state == TCB_DEAD || t->state == TCB_RETIRED) continue;
+        if (t->itimer_deadline_ns == 0 || now < t->itimer_deadline_ns) continue;
+        t->pending_sigs = t->pending_sigs | (1u << SIGALRM_N);
+        interval = t->itimer_interval_ns;
+        if (interval == 0) {
+            t->itimer_deadline_ns = 0;
+        } else {
+            next = t->itimer_deadline_ns;
+            guard = 0;
+            while (next <= now && guard < 8) {
+                if (interval > ~0ULL - next) {
+                    next = now + 1;
+                    break;
+                }
+                next = next + interval;
+                guard = guard + 1;
+            }
+            if (next <= now) {
+                if (interval > ~0ULL - now) next = ~0ULL;
+                else next = now + interval;
+            }
+            if (next == 0) next = 1;
+            t->itimer_deadline_ns = next;
+        }
+        if (t->state == TCB_SLEEPING || t->state == TCB_STOPPED) {
+            t->wait_chan = 0;
+            t->deadline_ns = 0;
+            t->deadline_ticks = 0;
+            t->timed_out = 0;
+            kick_mask = kick_mask | wake_task_to_rq_locked(i);
+        } else if (t->on_cpu != SCHED_CPU_NONE && t->on_cpu != sched_cpu_index()) {
+            u32 apic = smp_cpu_apic_id(t->on_cpu);
+            if (apic != 0xFFFFFFFFu) {
+                lapic_send_ipi(apic, (u32)SCHED_IPI_VECTOR);
+            }
+        }
+    }
+    runlock_unlock();
+    if (kick_mask != 0) kick_idle_cpus(kick_mask);
+}
 
 
 /* sigaction: SIG_DFL(0) / SIG_IGN(1) / custom handler VA.
@@ -4979,6 +5040,135 @@ void sched_timer_arm_ns(u64 abs_ns) {
     t->timed_out = 0;
     runlock_unlock();
     cpu_irq_restore(flags);
+}
+
+/* ITIMER_REAL is per task. value_ns == 0 disarms. On success *prev_ns is
+ * the previous remaining time (0 if none) and the return is 1. A value that
+ * would wrap the monotonic clock leaves the timer unchanged and returns 0. */
+u32 sched_itimer_set(u64 interval_ns, u64 value_ns, u64 *prev_ns) {
+    u64 flags = cpu_irq_save();
+    struct tcb *t;
+    u64 now;
+    u64 prev = 0;
+    u32 ok = 1;
+    runlock_lock();
+    t = &threads[sched_cur()];
+    now = sched_monotonic_ns();
+    if (t->itimer_deadline_ns != 0 && t->itimer_deadline_ns > now) {
+        prev = t->itimer_deadline_ns - now;
+    }
+    if (value_ns != 0 && value_ns > ~0ULL - now) {
+        ok = 0;
+    } else if (value_ns == 0) {
+        t->itimer_deadline_ns = 0;
+        t->itimer_interval_ns = 0;
+    } else {
+        u64 deadline = now + value_ns;
+        if (deadline == 0) deadline = 1;
+        t->itimer_interval_ns = interval_ns;
+        t->itimer_deadline_ns = deadline;
+    }
+    runlock_unlock();
+    cpu_irq_restore(flags);
+    if (ok && prev_ns) *prev_ns = prev;
+    return ok;
+}
+
+void sched_itimer_get(u64 *interval_ns, u64 *remaining_ns) {
+    u64 flags = cpu_irq_save();
+    struct tcb *t;
+    u64 now;
+    u64 interval = 0;
+    u64 remaining = 0;
+    runlock_lock();
+    t = &threads[sched_cur()];
+    now = sched_monotonic_ns();
+    interval = t->itimer_interval_ns;
+    if (t->itimer_deadline_ns != 0 && t->itimer_deadline_ns > now) {
+        remaining = t->itimer_deadline_ns - now;
+    }
+    runlock_unlock();
+    cpu_irq_restore(flags);
+    if (interval_ns) *interval_ns = interval;
+    if (remaining_ns) *remaining_ns = remaining;
+}
+
+/* exec replaces the image; the new program does not inherit the alarm. */
+void sched_itimer_disarm(void) {
+    u64 flags = cpu_irq_save();
+    struct tcb *t;
+    runlock_lock();
+    t = &threads[sched_cur()];
+    t->itimer_deadline_ns = 0;
+    t->itimer_interval_ns = 0;
+    runlock_unlock();
+    cpu_irq_restore(flags);
+}
+
+/* OOM killer hook: score = resident footprint + swap + oom_score_adj. */
+u32 sched_oom_kill(u32 dummy) {
+    u32 i;
+    u32 victim_pid = 0;
+    u64 best_score = 0;
+    (void)dummy;
+    runlock_lock();
+    for (i = 0; i < MAX_THREADS; i++) {
+        struct tcb *t = &threads[i];
+        u64 footprint;
+        u64 score;
+        if (t->state == TCB_FREE || t->state == TCB_DEAD || t->state == TCB_RETIRED) {
+            continue;
+        }
+        if (t->as_h == 0 || t->pid <= 1) {
+            continue;
+        }
+        if (t->oom_score_adj <= -1000) {
+            continue;
+        }
+        footprint = mem.as_memory_score_h(t->as_h);
+        score = footprint * 1024 + (u64)t->oom_score_adj;
+        if (score >= best_score) {
+            best_score = score;
+            victim_pid = t->pid;
+        }
+    }
+    runlock_unlock();
+    if (victim_pid != 0) {
+        (void)sched_signal_send(victim_pid, SIGKILL_N);
+    }
+    return victim_pid;
+}
+
+void sched_set_oom_score_adj(s32 adj) {
+    u64 flags = cpu_irq_save();
+    struct tcb *t;
+    runlock_lock();
+    t = &threads[sched_cur()];
+    if (adj < -1000) adj = -1000;
+    if (adj > 1000) adj = 1000;
+    t->oom_score_adj = adj;
+    runlock_unlock();
+    cpu_irq_restore(flags);
+}
+
+s32 sched_get_oom_score_adj(void) {
+    u64 flags = cpu_irq_save();
+    struct tcb *t;
+    s32 adj;
+    runlock_lock();
+    t = &threads[sched_cur()];
+    adj = t->oom_score_adj;
+    runlock_unlock();
+    cpu_irq_restore(flags);
+    return adj;
+}
+
+u32 sched_get_oom_score_adj_u32(void) {
+    s32 adj = sched_get_oom_score_adj();
+    if (adj < 0) {
+        return (u32)0;
+    }
+    return (u32)adj;
 }
 
 void sched_timer_arm_ticks(u64 abs_ticks) {
@@ -5551,7 +5741,7 @@ void sched_check_signals_frame(u64 *f_rip, u64 *f_rflags, u64 *f_rsp, u64 *f_rdi
                 return; /* one at a time */
             }
         }
-        if (sig == SIGINT_N || sig == SIGTERM_N) {
+        if (sig == SIGINT_N || sig == SIGTERM_N || sig == SIGALRM_N) {
             threads[sched_cur()].pending_sigs = 0;
             proc_terminate(128 + sig);
         }
@@ -5624,7 +5814,7 @@ u32 sched_has_pending_fatal(void) {
             pend &= ~(1u << sig);
         }
     }
-    if (pend & ((1u << SIGINT_N) | (1u << SIGTERM_N))) {
+    if (pend & ((1u << SIGINT_N) | (1u << SIGTERM_N) | (1u << SIGALRM_N))) {
         return 1;
     }
     return 0;

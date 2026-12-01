@@ -445,7 +445,8 @@ retries interrupted waits and rejects overflowing integer durations.
 This is a10ms interrupt-driven **boot-relative** clock: REALTIME still has no
 RTC/calendar epoch, and long boot-CPU IRQ exclusion/host-delayed interrupts can
 stall it. No TSC catch-up, suspend, CPU-hotplug or high-resolution timer claim.
-Timed futex waits and alarm/setitimer are not implemented by this correction.
+Timed futex waits were already wired. alarm/setitimer now arm ITIMER_REAL
+on the same monotonic clock and deliver SIGALRM; VIRTUAL/PROF stay unwired.
 An experimental writable/executable mmap restorer exposed the COW clone path
 setting NX on writable private pages after fork. `cow_copy_pt` now drops only
 `PTE_W` and keeps the parent's NX bit, so a writable-private executable page
@@ -467,7 +468,9 @@ cover that mapping.
    display window are a text console, not a pixel framebuffer, mouse/event
    layer, window system or GUI applications.
 
-REALTIME still lacks an RTC epoch, and timed futex waits are not wired.
+REALTIME still lacks an RTC epoch. Timed futex waits are wired, and
+ITIMER_REAL alarm/setitimer delivers SIGALRM. ITIMER_VIRTUAL and ITIMER_PROF
+are not wired.
 Script argv/shebang also remain unsupported (only source/. is tested; exec
 has eight argv slots and127-byte arguments), but adding utilities/scripts is
 not the current priority over filesystem, network and desktop fundamentals.

@@ -50,9 +50,14 @@ u64 cpu_irq_save(void) { return 0; }
 void cpu_irq_restore(u64 f) { (void)f; }
 void spin_lock(volatile u32 *p) { *p = 1; }
 void spin_unlock(volatile u32 *p) { *p = 0; }
+u64 pmm_alloc_page(void) { return 0; }
+u64 pmm_alloc_pages(u32 o) { (void)o; return 0; }
+void *kmalloc(u64 n) { (void)n; return 0; }
+void kfree(void *p) { (void)p; }
 void as_shootdown_range(u64 handle, u64 start, u64 end) {
     (void)handle; (void)start; (void)end;
 }
+static u32 swap_refs[4096];
 ''' + head + "\n" + funcs + r'''
 static u64 nxbit(u64 e) { return e & (1ULL << 63); }
 int main(void) {

@@ -34,6 +34,7 @@ extern void sched_set_environ_tcb_default(u32 tid);
 extern u64 sched_user_tick_count(void);
 extern u64 sched_current_as_h(void);
 extern void sched_replace_as(u64 new_as_h);
+extern void sched_itimer_disarm(void);
 
 /* sysfile.c */
 extern u32 copy_user_path_follow(char *dst, u64 upath, u32 follow);
@@ -129,8 +130,22 @@ static u64 load_elf_into(u64 as_h, u64 blob, u64 size) {
             continue;
         }
         flags = elf_u32(ph, 4);         /* PF_X=1 PF_W=2 PF_R=4 */
+        if (mem.as_get_wx_strict() != 0 && (flags & 2) && (flags & 1)) {
+            return 0;
+        }
         off = elf_u64(ph, 8);
         vaddr = elf_u64(ph, 16);
+        {
+            u16 etype = (u16)(elf_u32(blob, 16) & 0xFFFFu);
+            if (etype == 3 && vaddr < 0x80000000ULL) {
+                u64 base = mem.as_pie_base_h(as_h);
+                if (vaddr >= 0x400000ULL) {
+                    vaddr = base + (vaddr - 0x400000ULL);
+                } else {
+                    vaddr = base + vaddr;
+                }
+            }
+        }
         filesz = elf_u64(ph, 32);
         memsz = elf_u64(ph, 40);
         /* Reject malformed segments before any mapping or copy: file bytes
@@ -143,8 +158,11 @@ static u64 load_elf_into(u64 as_h, u64 blob, u64 size) {
         if (off + filesz < off || off + filesz > size) {
             return 0;
         }
-        if (vaddr > 0x80000000ULL - memsz) {
-            return 0;                  /* keep images in the lower half */
+        if (vaddr + memsz < vaddr || vaddr + memsz > 0x0000800000000000ULL) {
+            return 0;                  /* non-canonical / wrap (PIE may sit >2 GiB) */
+        }
+        if (vaddr < 0x10000ULL) {
+            return 0;                  /* null-page / low-VA guard */
         }
         prot = 1;                       /* PROT_READ */
         if (flags & 2) {
@@ -157,7 +175,19 @@ static u64 load_elf_into(u64 as_h, u64 blob, u64 size) {
             return 0;
         }
     }
-    return elf_u64(blob, 24);           /* e_entry */
+    {
+        u64 entry = elf_u64(blob, 24);
+        u16 etype = (u16)(elf_u32(blob, 16) & 0xFFFFu);
+        if (etype == 3) {
+            u64 base = mem.as_pie_base_h(as_h);
+            if (entry >= 0x400000ULL) {
+                entry = base + (entry - 0x400000ULL);
+            } else {
+                entry = base + entry;
+            }
+        }
+        return entry;
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -249,6 +279,11 @@ u32 proc_build_image(u64 kbuf, u64 size, u32 argc, const char *argbuf,
     }
     if (!mem.as_map_anon_h(as_h, UPROC_STACK_TOP - UPROC_STACK_SIZE,
                            UPROC_STACK_SIZE, 1 | 2)) {
+        mem.as_destroy_h(as_h);
+        return 0;
+    }
+    if (!mem.as_stack_guard_h(as_h, UPROC_STACK_TOP - UPROC_STACK_SIZE,
+                              UPROC_STACK_SIZE)) {
         mem.as_destroy_h(as_h);
         return 0;
     }
@@ -415,6 +450,7 @@ static u64 execve_exclusive(u64 path_u, u64 argv_u, u64 envp_u, u64 frame_p) {
     /* Commit: switch TCB + CR3 to the new space, then drop the old one. Kernel
      * stacks and this frame live in the shared higher half and survive. */
     old_as = as;
+    sched_itimer_disarm();
     sched_replace_as(new_as);
     if (old_as != 0) {
         mem.as_release_h(old_as);

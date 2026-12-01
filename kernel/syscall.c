@@ -79,6 +79,7 @@ extern u64 sys_brk(u64 newbrk);
 extern u64 sys_mmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off);
 extern u64 sys_mprotect(u64 addr, u64 len, u64 prot);
 extern u64 sys_nice(u64 inc);
+extern u64 sys_oom_score_adj(u64 op, u64 val);
 
 /* natcap.c */
 extern s64 sys_nat_channel_create(u64 send_out, u64 recv_out);
@@ -137,6 +138,9 @@ extern u64 sys_getppid(void);
 extern u64 sys_uname(u64 ubuf);
 extern u64 sys_nanosleep(u64 ureq, u64 urem);
 extern u64 sys_clock_gettime(u64 clockid, u64 utp);
+extern u64 sys_alarm(u64 seconds);
+extern u64 sys_getitimer(u64 which, u64 ucurr);
+extern u64 sys_setitimer(u64 which, u64 unew, u64 uold);
 
 /* proc.c */
 extern u32 proc_record_exit(u32 pid, u32 ppid, u64 code);
@@ -262,6 +266,7 @@ enum {
     SC_SYMLINK = 88,
     SC_READLINK = 89,
     SC_NICE = 503,            /* fakeos-specific; Linux has no nice(2) nr */
+    SC_OOM_SCORE_ADJ = 520,
     /* Native capability namespace (process-relative handles over kernel
      * native objects). fakeos-specific numbers, no Linux ABI collision. */
     SC_NAT_CHANNEL_CREATE = 504,
@@ -307,6 +312,9 @@ enum {
     SC_GETPPID = 110,
     SC_UNAME = 63,
     SC_NANOSLEEP = 35,
+    SC_GETITIMER = 36,
+    SC_ALARM = 37,
+    SC_SETITIMER = 38,
     SC_CLOCK_GETTIME = 228,
     SC_STATFS = 137,
     SC_UTIMENSAT = 280
@@ -647,6 +655,9 @@ static u64 syscall_dispatch_inner(struct syscall_frame *f) {
     if (f->rax == SC_NICE) {
         return sys_nice(f->rdi);
     }
+    if (f->rax == SC_OOM_SCORE_ADJ) {
+        return sys_oom_score_adj(f->rdi, f->rsi);
+    }
     if (f->rax == SC_NAT_CHANNEL_CREATE) {
         return sys_nat_channel_create(f->rdi, f->rsi);
     }
@@ -748,6 +759,15 @@ static u64 syscall_dispatch_inner(struct syscall_frame *f) {
     }
     if (f->rax == SC_CLOCK_GETTIME) {
         return sys_clock_gettime(f->rdi, f->rsi);
+    }
+    if (f->rax == SC_ALARM) {
+        return sys_alarm(f->rdi);
+    }
+    if (f->rax == SC_GETITIMER) {
+        return sys_getitimer(f->rdi, f->rsi);
+    }
+    if (f->rax == SC_SETITIMER) {
+        return sys_setitimer(f->rdi, f->rsi, f->rdx);
     }
     if (f->rax == SC_CLONE) {
         return sys_clone(f->rdi, f->rsi, f->rdx, f->r10);

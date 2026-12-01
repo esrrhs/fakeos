@@ -13,7 +13,7 @@ typedef unsigned long u64;typedef long i64;typedef unsigned int u32;typedef int 
 enum{VRUNTIME_SLICE=1,FD_BAD=0xffffffff,EINTR_SEL=-4,EINVAL_NEG=-22,EINTR_NEG=-4,POLLIN_F=1,POLLOUT_F=4,POLLNVAL_F=32,TICKS_PER_SEC=100,NS_PER_TICK=10000000,NS_PER_SEC=1000000000,CLOCK_REALTIME_ID=0,CLOCK_MONOTONIC_ID=1,CLOCK_BOOTTIME_ID=7,PARK_INTERRUPTED_F=2};
 static u64 sched_ticks,clock_ticks;static u32 active,sched_bsp_cpu,cpu,irq,charges,switches,locks,yields,interrupt_at,bad_range;
 static u32 select_wait_token;static u32 sched_run_lock;
-void test_irq(void){irq++;}void spin_lock(u32*p){locks++;}void runlock_lock_at(u32 site){locks++;}void rq_tick_lock(void){locks++;}void runlock_unlock(void){}void cfs_charge(u32 t,u32 v){charges++;}void cfs_update_min(void){}void sched_expire_timers_tick(void){}
+void test_irq(void){irq++;}void spin_lock(u32*p){locks++;}void runlock_lock_at(u32 site){locks++;}void rq_tick_lock(void){locks++;}void runlock_unlock(void){}void cfs_charge(u32 t,u32 v){charges++;}void cfs_update_min(void){}void sched_expire_timers_tick(void){}void sched_fire_itimers(void){}
 u32 sched_cpu_index(void){return cpu;}u32 sched_cur(void){return cpu;}u32 pick_next(u32 t){return t;}void sched_switch_to(u32 t){switches++;}
 u64 sched_current_as_h(void){return 1;}u32 test_range(u64 a,u64 p,u64 n){return !bad_range && p!=0;}
 /* tsc_hz()'s extern is at file scope in sysproc.c, so extraction loses it.
@@ -32,7 +32,7 @@ void reset(void){clock_ticks=100;yields=0;interrupt_at=0xffffffff;bad_range=0;}
 """
 SIGNAL_PRE=r"""package test;
 typedef unsigned long u64;typedef unsigned int u32;
-enum{SIGKILL_N=9,SIGINT_N=2,SIGTERM_N=15,SIGSTOP_N=19,SIGTSTP_N=20,SIGCONT_N=18,SIGTTIN_N=21,SIGTTOU_N=22,SA_RESTART_F=0x10000000};
+enum{SIGKILL_N=9,SIGINT_N=2,SIGALRM_N=14,SIGTERM_N=15,SIGSTOP_N=19,SIGTSTP_N=20,SIGCONT_N=18,SIGTTIN_N=21,SIGTTOU_N=22,SA_RESTART_F=0x10000000};
 struct task{u32 is_user,pid,pending_sigs,sig_ignore;u64 sig_handler[32],sig_flags[32];};
 static struct task threads[1];static int terminations,stops,delivered;static u64 code;
 u32 sched_cur(void){return 0;}void proc_terminate(u64 c){terminations++;code=c;}void sched_stop_self(u32 s){stops++;}

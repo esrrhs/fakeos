@@ -18,6 +18,7 @@ enum {
     MAP_PRIVATE   = 0x02,
     MAP_FIXED     = 0x10,
     MAP_ANONYMOUS = 0x20,
+    MAP_HUGETLB   = 0x40000,
 
     ENOSYS_NEG    = (u64)-38
 };
@@ -33,6 +34,8 @@ extern void sched_sleep(u64 chan);
 extern u32 sched_wakeup_n(u64 chan, u32 n);
 extern u32 sched_should_eintr(void);
 extern u32 sched_should_eintr_timer(void);
+extern void sched_set_oom_score_adj(s32 adj);
+extern u32 sched_get_oom_score_adj_u32(void);
 
 /* Fill one page for a VMA_FILE fault. Returns 1 on success (partial/EOF OK). */
 
@@ -121,6 +124,13 @@ u64 sys_mmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off) {
     }
 
     if (anon) {
+        if ((flags & MAP_HUGETLB) != 0) {
+            if (shared) {
+                return (u64)(-1);
+            }
+            va = mem.as_mmap_huge_h(as, addr, len, (u32)prot);
+            return va == 0 ? (u64)(-1) : va;
+        }
         if (off != 0) {
             return (u64)(-1);
         }
@@ -203,6 +213,19 @@ u64 sys_mprotect(u64 addr, u64 len, u64 prot) {
 
 u64 sys_brk(u64 newbrk) {
     return mem.as_brk_h(sched_current_as_h(), newbrk);
+}
+
+/* Fakeos nr 520: set/get OOM victim score (higher => kill first under OOM). */
+u64 sys_oom_score_adj(u64 op, u64 val) {
+    if (op == 0) {
+        return (u64)sched_get_oom_score_adj_u32();
+    }
+    if (op == 1) {
+        s32 adj = (s32)(val & 0xFFFFFFFFu);
+        sched_set_oom_score_adj(adj);
+        return 0;
+    }
+    return (u64)(-22);
 }
 
 /* int munmap(addr, len): page-aligned range inside one VMA. */
@@ -660,6 +683,88 @@ u64 sys_clock_gettime(u64 clockid, u64 utp) {
     return 0;
 }
 
+/* alarm(2) / setitimer(2) / getitimer(2): ITIMER_REAL only. VIRTUAL and
+ * PROF are not accounted. The deadline is the boot-relative monotonic clock.
+ * alarm is a one-shot and reports the previous remaining time rounded up
+ * to a whole second. */
+extern u32 sched_itimer_set(u64 interval_ns, u64 value_ns, u64 *prev_ns);
+extern void sched_itimer_get(u64 *interval_ns, u64 *remaining_ns);
+
+enum { ITIMER_REAL = 0 };
+
+static u32 timeval_pair_to_ns(i64 sec, i64 usec, u64 *out) {
+    if (sec < 0 || usec < 0 || usec >= 1000000) return 0;
+    if ((u64)sec > (~0ULL / 1000000000ULL)) return 0;
+    *out = (u64)sec * 1000000000ULL + (u64)usec * 1000ULL;
+    return 1;
+}
+
+static void ns_to_timeval(u64 ns, volatile u64 *sec, volatile u64 *usec) {
+    u64 sub;
+    *sec = ns / 1000000000ULL;
+    sub = ns % 1000000000ULL;
+    *usec = sub / 1000ULL;
+    if ((sub % 1000ULL) != 0) {
+        *usec = *usec + 1;
+        if (*usec == 1000000ULL) {
+            *sec = *sec + 1;
+            *usec = 0;
+        }
+    }
+}
+
+static void write_itimerval(u64 dst, u64 interval_ns, u64 remaining_ns) {
+    ns_to_timeval(interval_ns, (volatile u64 *)dst, (volatile u64 *)(dst + 8));
+    ns_to_timeval(remaining_ns, (volatile u64 *)(dst + 16), (volatile u64 *)(dst + 24));
+}
+
+u64 sys_getitimer(u64 which, u64 ucurr) {
+    u64 as = sched_current_as_h();
+    u64 interval = 0;
+    u64 remaining = 0;
+    if (which != ITIMER_REAL) return EINVAL_NEG;
+    if (as == 0 || ucurr == 0 || !mem.as_user_range_ok(as, ucurr, 32)) return EINVAL_NEG;
+    sched_itimer_get(&interval, &remaining);
+    write_itimerval(ucurr, interval, remaining);
+    return 0;
+}
+
+u64 sys_setitimer(u64 which, u64 unew, u64 uold) {
+    u64 as = sched_current_as_h();
+    u64 interval = 0;
+    u64 value = 0;
+    u64 old_interval = 0;
+    u64 old_remaining = 0;
+    i64 sec;
+    i64 usec;
+    if (which != ITIMER_REAL) return EINVAL_NEG;
+    if (as == 0 || unew == 0 || !mem.as_user_range_ok(as, unew, 32)) return EINVAL_NEG;
+    if (uold != 0 && !mem.as_user_range_ok(as, uold, 32)) return EINVAL_NEG;
+    sec = *(volatile i64 *)unew;
+    usec = *(volatile i64 *)(unew + 8);
+    if (!timeval_pair_to_ns(sec, usec, &interval)) return EINVAL_NEG;
+    sec = *(volatile i64 *)(unew + 16);
+    usec = *(volatile i64 *)(unew + 24);
+    if (!timeval_pair_to_ns(sec, usec, &value)) return EINVAL_NEG;
+    if (uold != 0) sched_itimer_get(&old_interval, &old_remaining);
+    if (!sched_itimer_set(interval, value, 0)) return EINVAL_NEG;
+    if (uold != 0) write_itimerval(uold, old_interval, old_remaining);
+    return 0;
+}
+
+u64 sys_alarm(u64 seconds) {
+    u64 prev = 0;
+    u64 value;
+    u64 sec_out;
+    if (seconds > (~0ULL / 1000000000ULL)) return EINVAL_NEG;
+    value = seconds * 1000000000ULL;
+    if (!sched_itimer_set(0, value, &prev)) return EINVAL_NEG;
+    if (prev == 0) return 0;
+    sec_out = prev / 1000000000ULL;
+    if ((prev % 1000000000ULL) != 0) sec_out = sec_out + 1;
+    return sec_out;
+}
+
 /* nanosleep(2): relative sleep via 100 Hz ticks + sched_yield (like poll).
  * Writes remaining time to rem on EINTR when rem != NULL. */
 u64 sys_nanosleep(u64 ureq, u64 urem) {
@@ -918,7 +1023,20 @@ u64 procfs_gen_meminfo(char *buf, u64 cap) {
     at = proc_put_u32(buf, cap, at, avail);
     at = proc_put(buf, cap, at, " kB\nMemUsed:\t");
     at = proc_put_u32(buf, cap, at, used);
-    at = proc_put(buf, cap, at, " kB\n");
+    at = proc_put(buf, cap, at, " kB\nSwapTotal:\t");
+    at = proc_put_u32(buf, cap, at, (u32)(mem.as_swap_pages_total() * 4));
+    at = proc_put(buf, cap, at, " kB\nSwapFree:\t");
+    at = proc_put_u32(buf, cap, at,
+                      (u32)((mem.as_swap_pages_total() - mem.as_swap_pages_used()) * 4));
+    at = proc_put(buf, cap, at, " kB\nHugePages_Total:\t");
+    at = proc_put_u32(buf, cap, at, (u32)(mem.pmm_total_pages() / 512));
+    at = proc_put(buf, cap, at, "\nNumaNodes:\t");
+    at = proc_put_u32(buf, cap, at, mem.pmm_numa_node_count());
+    at = proc_put(buf, cap, at, "\nReclaimed:\t");
+    at = proc_put_u32(buf, cap, at, (u32)mem.as_reclaimed_total());
+    at = proc_put(buf, cap, at, "\nOomKills:\t");
+    at = proc_put_u32(buf, cap, at, (u32)mem.as_oom_kills_total());
+    at = proc_put(buf, cap, at, "\n");
     return at;
 }
 

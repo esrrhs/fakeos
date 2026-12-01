@@ -78,7 +78,12 @@ enum {
     INFO_NONE      = 0xFFFFFFFF,
     INFO_BIG       = 0x80000000,
     SLAB_MAGIC     = 0x534C414242414C53ULL,   /* "SLABBALS" */
-    MAX_FRAMES     = 1048576               /* 4 GiB / 4 KiB (must match pmm.c) */
+    MAX_FRAMES     = 1048576,              /* Static first 4 GiB */
+    SECTION_SHIFT  = 16,
+    SECTION_FRAMES = 65536,
+    BASE_SECTIONS  = 16,
+    MAX_SECTIONS   = 256,                  /* 64 GiB sparse ceiling */
+    SEC_INFO_ORDER = 6                     /* 64 pages = 256 KiB (65536 * 4B) */
 };
 
 struct slab_header {
@@ -113,8 +118,62 @@ struct cpu_cache {
 
 static struct cpu_cache caches[MAX_CPUS_C][NCLASSES];
 
-/* Per-frame dispatch table (one u32 per physical frame). */
+/* Per-frame dispatch table: static first 4 GiB + sparse sections up to 64 GiB. */
 static u32 page_info[MAX_FRAMES];
+static u32 *sec_page_info[MAX_SECTIONS];
+
+static void slab_bind_base_sections(void) {
+    u32 s;
+    if (sec_page_info[0] != 0) {
+        return;
+    }
+    for (s = 0; s < BASE_SECTIONS; s++) {
+        sec_page_info[s] = &page_info[s * SECTION_FRAMES];
+    }
+}
+
+/* Requires heap_lock when allocating a new sparse section above 4 GiB. */
+static int slab_ensure_pfn_locked(u32 pfn) {
+    u32 sec = pfn >> SECTION_SHIFT;
+    u64 pa;
+    u32 *tbl;
+    u32 i;
+    slab_bind_base_sections();
+    if (sec >= MAX_SECTIONS) {
+        return 0;
+    }
+    if (sec_page_info[sec] != 0) {
+        return 1;
+    }
+    pa = pmm_alloc_pages(SEC_INFO_ORDER);
+    if (pa == 0) {
+        return 0;
+    }
+    tbl = (u32 *)(HHDM_BASE + pa);
+    for (i = 0; i < SECTION_FRAMES; i++) {
+        tbl[i] = 0;
+    }
+    sec_page_info[sec] = tbl;
+    return 1;
+}
+
+static u32 slab_info_get(u32 pfn) {
+    u32 sec = pfn >> SECTION_SHIFT;
+    slab_bind_base_sections();
+    if (sec >= MAX_SECTIONS || sec_page_info[sec] == 0) {
+        return 0;
+    }
+    return sec_page_info[sec][pfn & (SECTION_FRAMES - 1)];
+}
+
+static void slab_info_set_locked(u32 pfn, u32 val) {
+    u32 sec = pfn >> SECTION_SHIFT;
+    slab_bind_base_sections();
+    if (sec >= MAX_SECTIONS || sec_page_info[sec] == 0) {
+        return;
+    }
+    sec_page_info[sec][pfn & (SECTION_FRAMES - 1)] = val;
+}
 
 /* Central state per class. */
 static u64 slab_head[NCLASSES];      /* All-runs chain (diagnostics)      */
@@ -171,6 +230,10 @@ static int run_grow(u32 c) {
     u32 obj_size = class_size[c];
     u32 capacity = (u32)((RUN_BYTES - HEADER_SIZE) / obj_size);
     u32 base_pfn = (u32)(run / PAGE_SIZE);
+    if (!slab_ensure_pfn_locked(base_pfn + RUN_PAGES - 1)) {
+        pmm_free_pages(run, 3);
+        return 0;
+    }
 
     struct slab_header *h = (struct slab_header *)(HHDM_BASE + run);
     h->magic = SLAB_MAGIC;
@@ -196,7 +259,7 @@ static int run_grow(u32 c) {
     slab_head[c] = run;
     current_run[c] = run;
     for (i = 0; i < RUN_PAGES; i++) {
-        page_info[base_pfn + i] = c + 1;
+        slab_info_set_locked(base_pfn + i, c + 1);
     }
     return 1;
 }
@@ -309,8 +372,12 @@ static void *kmalloc_big_locked(u64 size) {
     }
     frames = (u32)1 << order;
     base_pfn = (u32)(block / PAGE_SIZE);
+    if (!slab_ensure_pfn_locked(base_pfn) || !slab_ensure_pfn_locked(base_pfn + frames - 1)) {
+        pmm_free_pages(block, order);
+        return 0;
+    }
     for (i = 0; i < frames; i++) {
-        page_info[base_pfn + i] = INFO_BIG | order;
+        slab_info_set_locked(base_pfn + i, INFO_BIG | order);
     }
     return (void *)(HHDM_BASE + block);
 }
@@ -365,19 +432,20 @@ void *kmalloc(u64 size) {
 }
 
 static void kfree_big_locked(u64 paddr, u32 pfn) {
-    u32 info = page_info[pfn];
+    u32 info = slab_info_get(pfn);
     u32 order;
     u32 frames;
     u32 base_pfn;
     u32 i;
-    if (info == INFO_NONE) {
+    (void)paddr;
+    if (info == 0 || info == INFO_NONE) {
         return;                        /* Double free / foreign pointer */
     }
     order = info & 0x7F;
     frames = (u32)1 << order;
     base_pfn = pfn & ~(frames - 1);
     for (i = 0; i < frames; i++) {
-        page_info[base_pfn + i] = INFO_NONE;
+        slab_info_set_locked(base_pfn + i, 0);
     }
     pmm_free_pages((u64)base_pfn * PAGE_SIZE, order);
 }
@@ -401,12 +469,12 @@ void kfree(void *ptr) {
     }
     paddr = vaddr - HHDM_BASE;
     pfn = (u32)(paddr / PAGE_SIZE);
-    if (pfn >= MAX_FRAMES) {
+    if ((pfn >> SECTION_SHIFT) >= MAX_SECTIONS) {
         return;
     }
 
-    info = page_info[pfn];
-    if (info == INFO_NONE) {
+    info = slab_info_get(pfn);
+    if (info == 0 || info == INFO_NONE) {
         return;                        /* Double free / foreign pointer */
     }
     if (info & INFO_BIG) {
