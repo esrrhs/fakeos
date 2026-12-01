@@ -54,6 +54,8 @@ enum {
 static u64 fake_ns;
 static u32 kicks;
 static u32 wakes;
+static volatile u32 sched_itimer_armed;
+static volatile u64 sched_ipi_resched;
 u64 cpu_irq_save(void) { return 0; }
 void cpu_irq_restore(u64 f) { (void)f; }
 void runlock_lock(void) {}
@@ -78,14 +80,17 @@ int main(void) {
     for (i = 0; i < sizeof(threads); i++) p[i] = 0;
     cpu_current[0] = 0;
     threads[0].state = TCB_RUNNABLE;
+    sched_itimer_armed = 0;
     fake_ns = 1000;
     if (!sched_itimer_set(2000000000ULL, 5000000000ULL, &prev) || prev != 0) return 1;
+    if (sched_itimer_armed != 1) return 13;
     sched_itimer_get(&interval, &remaining);
     if (interval != 2000000000ULL || remaining != 5000000000ULL) return 2;
     fake_ns = 1000 + 5000000000ULL;
     sched_fire_itimers();
     if ((threads[0].pending_sigs & (1u << SIGALRM_N)) == 0) return 3;
     if (threads[0].itimer_deadline_ns != fake_ns + 2000000000ULL) return 4;
+    if (sched_itimer_armed != 1) return 14;
     threads[0].pending_sigs = 0;
     sched_fire_itimers();
     if (threads[0].pending_sigs != 0) return 5;
@@ -94,20 +99,25 @@ int main(void) {
     sched_fire_itimers();
     if (threads[0].itimer_deadline_ns != 0) return 6;
     if ((threads[0].pending_sigs & (1u << SIGALRM_N)) == 0) return 7;
+    if (sched_itimer_armed != 0) return 15;
     threads[1].state = TCB_SLEEPING;
     threads[1].itimer_deadline_ns = fake_ns;
     threads[1].itimer_interval_ns = 0;
     threads[1].deadline_ns = 99;
+    sched_itimer_armed = 1;
     wakes = 0; kicks = 0;
     sched_fire_itimers();
     if (threads[1].state != TCB_RUNNABLE || threads[1].deadline_ns != 0) return 8;
     if (wakes != 1 || kicks != 1) return 9;
+    if (sched_itimer_armed != 0) return 16;
     fake_ns = ~0ULL - 10ULL;
     threads[0].itimer_deadline_ns = 50;
+    sched_itimer_armed = 1;
     if (sched_itimer_set(0, 100, &prev)) return 10;
     if (threads[0].itimer_deadline_ns != 50) return 11;
     sched_itimer_disarm();
     if (threads[0].itimer_deadline_ns != 0 || threads[0].itimer_interval_ns != 0) return 12;
+    if (sched_itimer_armed != 0) return 17;
     return 0;
 }
 '''
