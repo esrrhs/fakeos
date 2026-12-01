@@ -251,6 +251,7 @@ static volatile u64 sched_migrate_user;                /* user steals total   */
 static volatile u64 sched_migrate_kernel;              /* kernel steals total */
 static volatile u64 sched_balance_remote;              /* enqueues onto remote RQ */
 static volatile u64 sched_ipi_resched;                 /* resched IPIs sent */
+static volatile u32 sched_itimer_armed;                /* tasks with ITIMER_REAL due */
 static u32 sched_bsp_cpu;            /* Logical CPU index of the BSP       */
 static u32 active;                   /* Scheduler online flag              */
 /* Aggregate preemption events retain the scheduler/selftest contract. They
@@ -2545,6 +2546,7 @@ void sched_init(void) {
     sched_migrate_kernel = 0;
     sched_balance_remote = 0;
     sched_ipi_resched = 0;
+    sched_itimer_armed = 0;
     sched_bsp_cpu = smp_cpuid();
     if (sched_bsp_cpu >= SCHED_MAX_CPUS) {
         sched_bsp_cpu = 0;
@@ -4823,12 +4825,22 @@ enum {
 extern void proc_terminate(u64 code);
 
 /* BSP tick: a due ITIMER_REAL posts SIGALRM on that task and rearms.
- * One-shot timers disarm. Sleepers are woken so the signal is observable. */
+ * One-shot timers disarm. Sleepers are woken so the signal is observable.
+ * Fast-path when sched_itimer_armed==0 so the common tick does not scan
+ * every TCB under run_lock (that jitter broke the IPI-balance selftest). */
 static void sched_fire_itimers(void) {
     u32 i;
     u32 kick_mask = 0;
-    u64 now = sched_monotonic_ns();
+    u64 now;
+    if (sched_itimer_armed == 0) {
+        return;
+    }
+    now = sched_monotonic_ns();
     runlock_lock();
+    if (sched_itimer_armed == 0) {
+        runlock_unlock();
+        return;
+    }
     for (i = 0; i < MAX_THREADS; i++) {
         struct tcb *t = &threads[i];
         u64 interval;
@@ -4840,6 +4852,9 @@ static void sched_fire_itimers(void) {
         interval = t->itimer_interval_ns;
         if (interval == 0) {
             t->itimer_deadline_ns = 0;
+            if (sched_itimer_armed > 0) {
+                sched_itimer_armed = sched_itimer_armed - 1;
+            }
         } else {
             next = t->itimer_deadline_ns;
             guard = 0;
@@ -4868,6 +4883,7 @@ static void sched_fire_itimers(void) {
             u32 apic = smp_cpu_apic_id(t->on_cpu);
             if (apic != 0xFFFFFFFFu) {
                 lapic_send_ipi(apic, (u32)SCHED_IPI_VECTOR);
+                sched_ipi_resched = sched_ipi_resched + 1;
             }
         }
     }
@@ -5069,10 +5085,12 @@ u32 sched_itimer_set(u64 interval_ns, u64 value_ns, u64 *prev_ns) {
     u64 now;
     u64 prev = 0;
     u32 ok = 1;
+    u32 was_armed;
     runlock_lock();
     t = &threads[sched_cur()];
     now = sched_monotonic_ns();
-    if (t->itimer_deadline_ns != 0 && t->itimer_deadline_ns > now) {
+    was_armed = t->itimer_deadline_ns != 0 ? 1 : 0;
+    if (was_armed != 0 && t->itimer_deadline_ns > now) {
         prev = t->itimer_deadline_ns - now;
     }
     if (value_ns != 0 && value_ns > ~0ULL - now) {
@@ -5080,11 +5098,17 @@ u32 sched_itimer_set(u64 interval_ns, u64 value_ns, u64 *prev_ns) {
     } else if (value_ns == 0) {
         t->itimer_deadline_ns = 0;
         t->itimer_interval_ns = 0;
+        if (was_armed != 0 && sched_itimer_armed > 0) {
+            sched_itimer_armed = sched_itimer_armed - 1;
+        }
     } else {
         u64 deadline = now + value_ns;
         if (deadline == 0) deadline = 1;
         t->itimer_interval_ns = interval_ns;
         t->itimer_deadline_ns = deadline;
+        if (was_armed == 0) {
+            sched_itimer_armed = sched_itimer_armed + 1;
+        }
     }
     runlock_unlock();
     cpu_irq_restore(flags);
@@ -5117,6 +5141,9 @@ void sched_itimer_disarm(void) {
     struct tcb *t;
     runlock_lock();
     t = &threads[sched_cur()];
+    if (t->itimer_deadline_ns != 0 && sched_itimer_armed > 0) {
+        sched_itimer_armed = sched_itimer_armed - 1;
+    }
     t->itimer_deadline_ns = 0;
     t->itimer_interval_ns = 0;
     runlock_unlock();

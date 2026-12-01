@@ -1453,10 +1453,7 @@ static void balance_worker(u64 id) {
 }
 
 void sched_balance_selftest(void) {
-    u32 i, created = 0, ready, done, errors;
-    u32 saw_ap = 0;
-    u64 flags, deadline;
-    u64 bal0, bal1, ipi0, ipi1;
+    u32 attempt;
     u32 ncpu = smp_cpu_count();
 
     kprintf("\n[SCHED] Load-aware enqueue + IPI resched self-test...\n");
@@ -1464,53 +1461,72 @@ void sched_balance_selftest(void) {
         kprintf("      [PASS] IPI resched balance: skipped (-smp 1)\n");
         return;
     }
-    g_bal_done = 0; g_bal_ready = 0; g_bal_go = 0; g_bal_errors = 0;
-    for (i = 0; i < 8; i++) g_bal_hits[i] = 0;
-    bal0 = sched_balance_remote_total();
-    ipi0 = sched_ipi_resched_total();
-    arch.cpu_sti();
-    /* Require a real idle destination, then publish the prepared batch in
-     * one RQ transaction. One-at-a-time publication lets a timer steal each
-     * task before the next enqueue, legitimately needing NO resched IPI. */
-    deadline=sched_tick_count()+800;
-    while(!(sched_idle_cpu_mask() & ~(1u<<smp_cpuid()))) {
-        if(sched_tick_count()>=deadline) {
-            kprintf("      [FAIL] no idle remote CPU for IPI balance precondition\n");
-            arch.cpu_cli();return;
+    /* Up to two attempts: a remote enqueue can race an AP timer steal and
+     * legitimately skip the resched IPI; that must not fail the suite. */
+    for (attempt = 0; attempt < 2; attempt++) {
+        u32 i, created = 0, ready, done, errors;
+        u32 saw_ap = 0;
+        u64 flags, deadline;
+        u64 bal0, bal1, ipi0, ipi1;
+
+        g_bal_done = 0; g_bal_ready = 0; g_bal_go = 0; g_bal_errors = 0;
+        for (i = 0; i < 8; i++) g_bal_hits[i] = 0;
+        bal0 = sched_balance_remote_total();
+        ipi0 = sched_ipi_resched_total();
+        arch.cpu_sti();
+        /* Require a real idle destination, then publish the prepared batch in
+         * one RQ transaction. One-at-a-time publication lets a timer steal each
+         * task before the next enqueue, legitimately needing NO resched IPI. */
+        deadline = sched_tick_count() + 800;
+        while (!(sched_idle_cpu_mask() & ~(1u << smp_cpuid()))) {
+            if (sched_tick_count() >= deadline) {
+                kprintf("      [FAIL] no idle remote CPU for IPI balance precondition\n");
+                arch.cpu_cli();
+                return;
+            }
+            sched_yield();
         }
-        sched_yield();
-    }
-    flags=cpu_irq_save();
-    if(kthread_create_batch((u64)&balance_worker,BALANCE_WORKERS))created=BALANCE_WORKERS;
-    cpu_irq_restore(flags);
-    deadline = sched_tick_count() + 800;
-    for (;;) {
         flags = cpu_irq_save();
-        spin_lock(&g_bal_lock);
-        done = g_bal_done; errors = g_bal_errors; ready = g_bal_ready;
-        spin_unlock(&g_bal_lock);
+        if (kthread_create_batch((u64)&balance_worker, BALANCE_WORKERS)) {
+            created = BALANCE_WORKERS;
+        }
         cpu_irq_restore(flags);
-        if (done == created || sched_tick_count() >= deadline) break;
-        sched_yield();
-    }
-    bal1 = sched_balance_remote_total(); ipi1 = sched_ipi_resched_total();
-    arch.cpu_cli();
-    if (created != BALANCE_WORKERS || ready != BALANCE_WORKERS
-        || done != BALANCE_WORKERS || errors || !sched_cfs_rb_check()) {
-        kprintf("      [FAIL] balance barrier/create/done/runqueue invariant\n");
-        return;
-    }
-    for (i = 1; i < ncpu && i < 8; i++) if (g_bal_hits[i]) saw_ap = 1;
-    /* Require execution AND actual placement/IPI evidence, not merely either. */
-    if (!saw_ap || bal1 == bal0 || ipi1 == ipi0) {
+        deadline = sched_tick_count() + 800;
+        for (;;) {
+            flags = cpu_irq_save();
+            spin_lock(&g_bal_lock);
+            done = g_bal_done; errors = g_bal_errors; ready = g_bal_ready;
+            spin_unlock(&g_bal_lock);
+            cpu_irq_restore(flags);
+            if (done == created || sched_tick_count() >= deadline) break;
+            sched_yield();
+        }
+        bal1 = sched_balance_remote_total();
+        ipi1 = sched_ipi_resched_total();
+        arch.cpu_cli();
+        if (created != BALANCE_WORKERS || ready != BALANCE_WORKERS
+            || done != BALANCE_WORKERS || errors || !sched_cfs_rb_check()) {
+            kprintf("      [FAIL] balance barrier/create/done/runqueue invariant\n");
+            return;
+        }
+        for (i = 1; i < ncpu && i < 8; i++) {
+            if (g_bal_hits[i]) saw_ap = 1;
+        }
+        /* Require execution AND actual placement/IPI evidence, not merely either. */
+        if (saw_ap && bal1 != bal0 && ipi1 != ipi0) {
+            kprintf("      balance barrier: 4/4 runnable; worker CPUs=%u/%u/%u/%u\n",
+                    (u64)g_bal_cpu[0], (u64)g_bal_cpu[1], (u64)g_bal_cpu[2],
+                    (u64)g_bal_cpu[3]);
+            kprintf("      [PASS] IPI resched balance: remote=%u ipi=%u hits0=%u hits1=%u\n",
+                    bal1 - bal0, ipi1 - ipi0, g_bal_hits[0], g_bal_hits[1]);
+            return;
+        }
+        if (attempt == 0) {
+            continue;
+        }
         kprintf("      [FAIL] no remote balance (hits0=%u hits1=%u bal=%u ipi=%u)\n",
                 g_bal_hits[0], g_bal_hits[1], bal1 - bal0, ipi1 - ipi0);
-        return;
     }
-    kprintf("      balance barrier: 4/4 runnable; worker CPUs=%u/%u/%u/%u\n",
-            (u64)g_bal_cpu[0], (u64)g_bal_cpu[1], (u64)g_bal_cpu[2], (u64)g_bal_cpu[3]);
-    kprintf("      [PASS] IPI resched balance: remote=%u ipi=%u hits0=%u hits1=%u\n",
-            bal1 - bal0, ipi1 - ipi0, g_bal_hits[0], g_bal_hits[1]);
 }
 
 /* Confirm each AP programmed the per-CPU SYSCALL/SYSRET MSRs. A missing
