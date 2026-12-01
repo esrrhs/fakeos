@@ -266,7 +266,6 @@ enum {
     SC_SYMLINK = 88,
     SC_READLINK = 89,
     SC_NICE = 503,            /* fakeos-specific; Linux has no nice(2) nr */
-    SC_OOM_SCORE_ADJ = 520,
     /* Native capability namespace (process-relative handles over kernel
      * native objects). fakeos-specific numbers, no Linux ABI collision. */
     SC_NAT_CHANNEL_CREATE = 504,
@@ -291,6 +290,8 @@ enum {
     SC_NAT_TASK_EXIT = 526,
     SC_NAT_EXEC_WAIT = 527,
     SC_NAT_EXEC_CANCEL = 528,
+    /* Must not collide with NAT_* above (520 was LOCK_TIMED). */
+    SC_OOM_SCORE_ADJ = 529,
     /* Zero-copy raw device rings (AF_XDP analogue). */
     SC_RAW_CREATE = 509,
     SC_RAW_MAP = 510,

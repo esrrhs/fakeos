@@ -215,7 +215,7 @@ u64 sys_brk(u64 newbrk) {
     return mem.as_brk_h(sched_current_as_h(), newbrk);
 }
 
-/* Fakeos nr 520: set/get OOM victim score (higher => kill first under OOM). */
+/* Fakeos nr 529: set/get OOM victim score (higher => kill first under OOM). */
 u64 sys_oom_score_adj(u64 op, u64 val) {
     if (op == 0) {
         return (u64)sched_get_oom_score_adj_u32();
