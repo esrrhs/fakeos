@@ -28,6 +28,20 @@ def main():
     must_contain(AS, "as_stack_guard_h")
     must_contain(AS, "memcg_limit")
     must_contain(AS, "strict_wx_reject")
+    # AS_KMALLOC_BYTES must match host sizeof(struct address_space) including
+    # trailing 8-byte ABI padding (3184); under-allocating corrupts the slab.
+    m = re.search(
+        r"AS_KMALLOC_BYTES\s*=\s*([^;]+);",
+        AS,
+        re.S,
+    )
+    if not m:
+        raise SystemExit("AS_KMALLOC_BYTES missing")
+    expr = re.sub(r"\(u64\)", "", m.group(1))
+    expr = re.sub(r"MAX_VMA\b", "64", expr)
+    expr = re.sub(r"\s+", "", expr)
+    if eval(expr, {"__builtins__": {}}, {}) != 3184:
+        raise SystemExit(f"AS_KMALLOC_BYTES must equal 3184, got {expr}")
 
     src = r'''package test;
 typedef unsigned int u32;

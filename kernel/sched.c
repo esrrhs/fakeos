@@ -2478,6 +2478,9 @@ void sched_init(void) {
         threads[i].deadline_ns = 0;
         threads[i].deadline_ticks = 0;
         threads[i].timed_out = 0;
+        threads[i].itimer_deadline_ns = 0;
+        threads[i].itimer_interval_ns = 0;
+        threads[i].oom_score_adj = 0;
         threads[i].fs_base = 0;
         threads[i].clear_child_tid = 0;
         threads[i].pinned_fh = FD_EMPTY;
@@ -2699,6 +2702,9 @@ static u32 kthread_prepare(u64 entry, u64 arg) {
     threads[i].deadline_ns = 0;
     threads[i].deadline_ticks = 0;
     threads[i].timed_out = 0;
+    threads[i].itimer_deadline_ns = 0;
+    threads[i].itimer_interval_ns = 0;
+    threads[i].oom_score_adj = 0;
     threads[i].fs_base = 0;
     threads[i].clear_child_tid = 0;
     threads[i].pinned_fh = FD_EMPTY;
@@ -2785,6 +2791,9 @@ u32 kthread_create_user(u64 entry_rip, u64 user_rsp, u64 as_h, u32 pid) {
     threads[i].deadline_ns = 0;
     threads[i].deadline_ticks = 0;
     threads[i].timed_out = 0;
+    threads[i].itimer_deadline_ns = 0;
+    threads[i].itimer_interval_ns = 0;
+    threads[i].oom_score_adj = 0;
     threads[i].fs_base = 0;
     threads[i].clear_child_tid = 0;
     threads[i].pinned_fh = FD_EMPTY;
@@ -2878,6 +2887,9 @@ u32 sched_spawn_native_prepare(struct sched_spawn_req *req) {
     threads[i].deadline_ns = 0;
     threads[i].deadline_ticks = 0;
     threads[i].timed_out = 0;
+    threads[i].itimer_deadline_ns = 0;
+    threads[i].itimer_interval_ns = 0;
+    threads[i].oom_score_adj = 0;
     threads[i].fs_base = 0;
     threads[i].clear_child_tid = 0;
     threads[i].pinned_fh = FD_EMPTY;
@@ -3064,6 +3076,9 @@ u32 sched_clone_user(u64 frame_base, u64 child_as_h, u32 child_pid) {
     threads[i].deadline_ns = 0;
     threads[i].deadline_ticks = 0;
     threads[i].timed_out = 0;
+    threads[i].itimer_deadline_ns = 0;
+    threads[i].itimer_interval_ns = 0;
+    threads[i].oom_score_adj = 0;
     threads[i].fs_base = threads[sched_cur()].fs_base;
     threads[i].clear_child_tid = 0;
     threads[i].pinned_fh = FD_EMPTY;
@@ -3205,6 +3220,9 @@ u32 sched_clone_thread(u64 fn, u64 user_stack, u64 arg, u32 child_tid) {
     threads[i].deadline_ns = 0;
     threads[i].deadline_ticks = 0;
     threads[i].timed_out = 0;
+    threads[i].itimer_deadline_ns = 0;
+    threads[i].itimer_interval_ns = 0;
+    threads[i].oom_score_adj = 0;
     threads[i].fs_base = 0;
     threads[i].clear_child_tid = 0;
     threads[i].pinned_fh = FD_EMPTY;
@@ -6072,6 +6090,9 @@ u32 sched_smp_start(void) {
         threads[slot].deadline_ns = 0;
         threads[slot].deadline_ticks = 0;
         threads[slot].timed_out = 0;
+        threads[slot].itimer_deadline_ns = 0;
+        threads[slot].itimer_interval_ns = 0;
+        threads[slot].oom_score_adj = 0;
         threads[slot].fs_base = 0;
         threads[slot].clear_child_tid = 0;
         threads[slot].pinned_fh = FD_EMPTY;

@@ -4034,8 +4034,14 @@ static int native_modern_probe(void) {
         if (pid < 0) return 30;
         if (pid == 0) {
             u64 ct0 = life_now();
-            long lrc = u_nat_mutex_lock_timed(mu, ct0 + 30000000UL);
-            u_exit(lrc == -110 && (life_now() - ct0 >= 20000000UL) ? 0 : 91);
+            long lrc;
+            u64 elapsed;
+            if (ct0 == 0) u_exit(92); /* clock_gettime failed in child */
+            lrc = u_nat_mutex_lock_timed(mu, ct0 + 30000000UL);
+            elapsed = life_now() - ct0;
+            if (lrc == -110 && elapsed >= 20000000UL) u_exit(0);
+            if (lrc != -110) u_exit(93); /* unexpected lock_timed errno */
+            u_exit(94); /* timed out too fast (<20ms) */
         }
         if (u_wait4(pid, &st, 0, 0) != pid || ((st >> 8) & 255) != 0) return 31;
     }

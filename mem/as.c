@@ -303,9 +303,11 @@ static u32 ref_sub_ge1_locked(volatile u32 *p) {
     return old;
 }
 
-/* Slab object size for struct address_space (manual sum for fakecc). */
+/* Slab object size for struct address_space (manual sum for fakecc).
+ * Trailing +4 covers the ABI pad to 8-byte struct alignment after five u32
+ * fields (host sizeof == 3184; the unpadded field sum is 3180). */
 static const u64 AS_KMALLOC_BYTES =
-    8 + (u64)MAX_VMA * 48 + 8 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 4 + 4 + 4 + 4 + 4;
+    8 + (u64)MAX_VMA * 48 + 8 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 4 + 4 + 4 + 4 + 4 + 4;
 
 /* Swap slot pool: each slot owns one 4 KiB frame holding swapped page data. */
 static u64 swap_frames[MAX_SWAP_SLOTS];
