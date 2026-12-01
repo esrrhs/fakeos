@@ -90,7 +90,7 @@ PYEOF
 fi
 
 # Kernel C sources, preserving package directories.
-for pkg in types arch drivers kernel mem fs; do
+for pkg in flrt types arch drivers kernel mem fs; do
     mkdir -p "$STAGE/src/$pkg"
     cp "$ROOT/$pkg"/*.c "$STAGE/src/$pkg/"
 done
@@ -174,7 +174,7 @@ EOF
 
 # Prebuilt host asm objects (boot/ap_tramp/etc.; no in-OS assembler required here).
 # ap_tramp_blob embeds the SIPI trampoline flat binary used by arch/smp.c.
-for a in boot desc io sysentry switch ap_tramp_blob; do
+for a in boot desc io sysentry switch setjmp ap_tramp_blob; do
     cp "$BUILD/$a.o" "$STAGE/asm/$a.o"
 done
 # Userland blob (init/sh/hello/cat/ls/kbuild/ldfake + motd/environ):

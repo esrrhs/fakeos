@@ -76,6 +76,7 @@ struct mod_entry {
 /* All shipped kernel C modules (pkg directory + file stem), matching
  * the host Makefile's object list. */
 static const struct mod_entry modules[] = {
+    { "flrt",   "flrt" },
     { "types",  "types" },
     { "arch",   "arch" },
     { "arch",   "gdt" },
@@ -382,6 +383,7 @@ int main(void) {
         add_arg(line, &used, "/asm/io.o");
         add_arg(line, &used, "/asm/sysentry.o");
         add_arg(line, &used, "/asm/switch.o");
+        add_arg(line, &used, "/asm/setjmp.o");
         add_arg(line, &used, "/asm/ap_tramp_blob.o");
         add_arg(line, &used, "/asm/userblob.o");
         add_arg(line, &used, "/asm/m5stub.o");

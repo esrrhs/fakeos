@@ -2,12 +2,16 @@
 # fakeos - Makefile
 # ==============================================================================
 
+# Ensure tools/bin fallback (e.g. containerized QEMU wrapper) is reachable by
+# both Make recipes and Python regression scripts when native QEMU is absent.
+export PATH := $(PATH):$(CURDIR)/tools/bin
+
 # Toolchain configuration (Auto-detect cross-compiler or native Linux/macOS tools)
-# Prefer sibling ../fakecc/build/fakecc (merged master: #112 -T/--kernel-multiboot
-# /%gs:disp/growable link_kernel; #113 -f bin|-f elf64 NASM-subset). Else PATH.
-FCC       ?= $(shell f='$(CURDIR)/../fakecc/build/fakecc'; if [ -x "$$f" ]; then echo "$$f"; else which fakecc 2>/dev/null || echo fakecc; fi)
+# Prefer sibling ../fakecc/build/fakecc, then local /tmp/fakecc-prefix/bin/fakecc, else PATH.
+FCC       ?= $(shell for f in '$(CURDIR)/../fakecc/build/fakecc' '/tmp/fakecc-prefix/bin/fakecc'; do if [ -x "$$f" ]; then echo "$$f"; exit 0; fi; done; which fakecc 2>/dev/null || echo fakecc)
+LUA_BOOT  ?= $(shell which lua 2>/dev/null || echo lua)
 NASM      ?= $(shell which nasm 2>/dev/null || echo nasm)
-QEMU      ?= $(shell which qemu-system-x86_64 2>/dev/null || echo qemu-system-x86_64)
+QEMU      ?= $(shell which qemu-system-x86_64 2>/dev/null || echo '$(CURDIR)/tools/bin/qemu-system-x86_64')
 
 ifeq ($(origin LD),default)
 LD        := $(shell which x86_64-elf-ld 2>/dev/null || which x86_64-linux-gnu-ld 2>/dev/null || echo ld)
@@ -28,7 +32,7 @@ ROOT_DIR  := $(shell pwd)
 # (milestone 5). Never modified by this build; tools/m5_build_fakecc.sh works
 # in a throwaway /tmp copy and compiles checked-in v0/*.c with the seed FCC
 # (no CMake/cc/cpp in the normal fakeos path).
-FAKECC_SRC ?= $(ROOT_DIR)/../fakecc
+FAKECC_SRC ?= $(shell if [ -d /tmp/fakecc/v0 ] && [ -d /tmp/fakecc/src ]; then echo /tmp/fakecc; else echo '$(ROOT_DIR)/../fakecc'; fi)
 # Host fakecc-only path (USE_FAKECC_ASM / FAKECC_LINK / FAKECC_BOOT_BIN) needs
 # fakecc with -T, --kernel-multiboot, %gs:disp, growable link_kernel (#112) and
 # -f bin|-f elf64 NASM-subset (#113; master >= c53fc4ea). Multi-target trees
@@ -107,7 +111,9 @@ OBJS := \
 	$(BUILD_DIR)/desc.o \
 	$(BUILD_DIR)/switch.o \
 	$(BUILD_DIR)/sysentry.o \
+	$(BUILD_DIR)/setjmp.o \
 	$(BUILD_DIR)/ap_tramp_blob.o \
+	$(BUILD_DIR)/flrt.o \
 	$(BUILD_DIR)/types.o \
 	$(BUILD_DIR)/arch.o \
 	$(BUILD_DIR)/gdt.o \
@@ -217,6 +223,11 @@ $(BUILD_DIR)/switch.o: arch/x86_64/switch.S
 	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/sysentry.o: arch/x86_64/sysentry.S
+	@mkdir -p $(BUILD_DIR)
+	@echo "  [FAKECC]  $<"
+	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/setjmp.o: arch/x86_64/setjmp.S
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
 	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
@@ -364,6 +375,11 @@ $(M5OBJ): $(M5ASM)
 endif
 
 # C objects compiled with fakecc
+$(BUILD_DIR)/flrt.o: flrt/flrt.c
+	@mkdir -p $(BUILD_DIR)
+	@echo "  [FAKECC]  $<"
+	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/types.o: types/types.c
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"

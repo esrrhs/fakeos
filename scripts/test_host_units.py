@@ -22,6 +22,7 @@ FCC = os.environ.get('FCC', 'fakecc')
 TIMEOUT = 300
 
 SUITES = [
+    'tools/test_flrt.py',
     'tools/test_clock_io.py',
     'tools/test_cp_io.py',
     'tools/test_dirent_io.py',
