@@ -10,7 +10,8 @@ import sys
 import tempfile
 import time
 from bootstrap_transfer import (capture_dump, decode_dumpbin,
-                                dump_transfer_budget, prepare_reference_image)
+                                dump_transfer_budget, expected_kernel_module_count,
+                                prepare_reference_image)
 
 KERNEL = "build/fakeos.elf"
 REBUILT = "build/fakeos-rebuilt.elf"
@@ -560,9 +561,11 @@ def run_checks(disk):
         "VMAIO adjacency/content/hole/offset OK",
         "[kbuild] truncated object rejected cleanly",
         "[kbuild] identical kernel/kmain.o",
+        "[kbuild] identical flrt/flrt.o",
         # every kernel module recompiled by the in-OS compiler matches the
-        # host reference object byte-for-byte
-        re.compile(r"\[kbuild\] all 43 kernel objects byte-identical"),
+        # host reference object byte-for-byte. Count comes from kbuild.c and
+        # the Makefile C-object list, not a stale hardcoded 43.
+        re.compile(rf"\[kbuild\] all {expected_kernel_module_count()} kernel objects byte-identical"),
         # ldfake linked the multiboot kernel image
         "[ldfake] wrote /mnt/fakeos-new",
         "[kbuild] kernel image linked: /mnt/fakeos-new",
@@ -633,10 +636,11 @@ def run_checks(disk):
         ("ls /bin lists ldfake", "\nldfake\n" in norm),
         ("ls /bin lists dumpbin", "\ndumpbin\n" in norm),
         # every module accounted for, and all of them identical
-        ("all 43 modules accounted for",
-         identical + mismatches == 43),
-        (f"all 43 modules byte-identical (saw {identical} identical, "
-         f"{mismatches} mismatched)", identical == 43 and mismatches == 0),
+        (f"all {expected_kernel_module_count()} modules accounted for",
+         identical + mismatches == expected_kernel_module_count()),
+        (f"all {expected_kernel_module_count()} modules byte-identical (saw {identical} identical, "
+         f"{mismatches} mismatched)",
+         identical == expected_kernel_module_count() and mismatches == 0),
         ("no kbuild FAIL line", "[kbuild] FAIL" not in stdout),
         ("no ldfake error line", "ldfake: " not in stdout
                                  or "[ldfake] wrote" in stdout),

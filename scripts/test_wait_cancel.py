@@ -19,5 +19,12 @@ for cpu in [1,2,4]:
   summary=re.search(r'\[WAIT\] (PASS|FAIL) interruptible admission cases=18 failures=(\d+) CPU-mask=0x([0-9a-f]+)',out)
   rows.append({'cpus':cpu,'cases':cases,'summary':summary.groups() if summary else None});(e/'results.json').write_text(json.dumps(rows,indent=2)+'\n')
   assert len(cases)==18 and summary, 'incomplete wait probe'
-  if not a.observe: assert summary[1]=='PASS' and all(c[3]=='1' and c[5]=='0' for c in cases) and '[FAIL]' not in out, 'wait admission regression'
+  # Keep the wait-admission bar: 18/18 cases, done=1, rescues=0, summary PASS,
+  # and any explicit [WAIT] FAIL (suite, coordinator allocation, or deadline).
+  # CPU-mask stays in the parsed summary and is printed with the result.
+  # Do not treat unrelated boot diagnostics such as
+  # "[FAIL] APIC Timer Calibration" as a wait-admission regression; that
+  # check is already required by test_qemu.py ("[PASS] APIC Timer Calibration").
+  if not a.observe:
+    assert summary[1]=='PASS' and all(c[3]=='1' and c[5]=='0' for c in cases) and '[WAIT] FAIL' not in out, 'wait admission regression'
   print('SMP',cpu,'OBSERVED' if a.observe else 'PASS',summary.groups(),flush=True)

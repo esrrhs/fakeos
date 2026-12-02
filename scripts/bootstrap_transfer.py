@@ -38,27 +38,71 @@ def dump_transfer_budget(expected_size):
     return min(MAX_TRANSFER_SECONDS, max(120, seconds))
 
 
-def prepare_reference_image():
-    """Use the actual built linker on trusted staged refs/asm (Linux CI).
+# Assembler and blob objects in Makefile OBJS that kbuild does not recompile.
+_NON_C_OBJS = {
+    "boot", "io", "desc", "switch", "sysentry", "setjmp",
+    "ap_tramp_blob", "m5blob", "userblob",
+}
 
-    This native run is ONLY an oracle for byte count/hash. It never substitutes
-    for guest compilation, linking, serial transfer, or second-boot acceptance.
+# Modules that must stay in the guest rebuild even as the total count grows.
+_REQUIRED_C_MODULES = {
+    ("flrt", "flrt"),
+    ("kernel", "native"),
+    ("kernel", "natcap"),
+    ("kernel", "epoll"),
+    ("kernel", "tsc"),
+    ("kernel", "kmain"),
+}
+
+
+def load_bootstrap_modules():
+    """Parse user/kbuild.c and the Makefile OBJS C-module list; they must match.
+
+    The previous hardcoded count of 43 went stale when flrt was added to both
+    lists in dbaa91b, so the host reference oracle now derives the expected set
+    from those manifests instead of a magic number.
     """
     source = Path("user/kbuild.c").read_text()
     block = re.search(r"static const struct mod_entry modules\[\]\s*=\s*\{(.*?)\n\};", source, re.S)
     if block is None:
         raise ValueError("cannot find bootstrap module manifest")
     modules = re.findall(r'\{\s*"(\w+)"\s*,\s*"(\w+)"\s*\}', block[1])
-    if (len(modules) != 43 or len(set(modules)) != 43
+    makefile = Path("Makefile").read_text()
+    objs = re.search(r"^OBJS := \\\n((?:.*\\\n)*.*\n)", makefile, re.M)
+    if objs is None:
+        raise ValueError("cannot find Makefile OBJS list")
+    c_names = [n for n in re.findall(r"\$\(BUILD_DIR\)/([A-Za-z0-9_]+)\.o", objs[1])
+               if n not in _NON_C_OBJS]
+    names = [name for _, name in modules]
+    if (not modules
             or modules[-1] != ("kernel", "kmain")
-            or ("kernel", "native") not in modules
-            or ("kernel", "natcap") not in modules
-            or ("kernel", "epoll") not in modules
-            or ("kernel", "tsc") not in modules):
-        raise ValueError("reference must include all 43 modules, including native, natcap, epoll, tsc and kmain")
+            or len(set(modules)) != len(modules)
+            or names != c_names
+            or not _REQUIRED_C_MODULES.issubset(set(modules))):
+        raise ValueError(
+            "reference must include every Makefile C module, including "
+            "flrt, native, natcap, epoll, tsc and kmain"
+        )
+    return modules
+
+
+def expected_kernel_module_count():
+    """Number of C modules the in-OS rebuild must account for, byte-identical."""
+    return len(load_bootstrap_modules())
+
+
+def prepare_reference_image():
+    """Use the actual built linker on trusted staged refs/asm (Linux CI).
+
+    This native run is ONLY an oracle for byte count/hash. It never substitutes
+    for guest compilation, linking, serial transfer, or second-boot acceptance.
+    """
+    modules = load_bootstrap_modules()
     paths = ["asm/boot.o"] + [f"ref/{p}/{n}.o" for p, n in modules]
+    # Keep this list aligned with user/kbuild.c's ldfake @response file, including
+    # setjmp.o: flrt resolves fl_setjmp/fl_longjmp from arch/x86_64/setjmp.S.
     paths += [f"asm/{n}.o" for n in (
-        "desc", "io", "sysentry", "switch", "ap_tramp_blob", "userblob", "m5stub")]
+        "desc", "io", "sysentry", "switch", "setjmp", "ap_tramp_blob", "userblob", "m5stub")]
     args = Path("build/fakeos-reference.args").resolve()
     output = Path("build/fakeos-reference.elf").resolve()
     args.write_text("\n".join(paths) + "\n")
