@@ -88,6 +88,36 @@ extern u32 epoll_retain(u32 fh);
 extern u32 eventfd_close(u32 fh);
 extern u32 epoll_close(u32 fh);
 
+/* kernel/input.c + kernel/shm.c */
+extern u32 input_fh_is(u32 fh);
+extern u32 input_open(u32 open_flags);
+extern u32 input_retain(u32 fh);
+extern u32 input_close(u32 fh);
+extern u32 input_can_read(u32 fh);
+extern u64 input_read(u32 fh, char *kbuf, u64 len);
+extern u64 input_write(u32 fh, const char *kbuf, u64 len);
+
+extern u32 shm_is_path(const char *path);
+extern u32 shm_fh_is(u32 fh);
+extern u32 shm_open(const char *path, u32 open_flags);
+extern u32 shm_unlink(const char *path);
+extern u32 shm_retain(u32 fh);
+extern u32 shm_close(u32 fh);
+extern u32 shm_ftruncate(u32 fh, u64 length);
+extern u64 shm_size(u32 fh);
+extern u64 shm_lseek(u32 fh, u64 off, u32 whence);
+extern u64 shm_read(u32 fh, char *kbuf, u64 len);
+extern u64 shm_write(u32 fh, const char *kbuf, u64 len);
+
+static u32 kstr_eq(const char *a, const char *b) {
+    u32 i = 0;
+    while (a[i] != 0 && b[i] != 0) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return a[i] == b[i] ? 1u : 0u;
+}
+
 /* kernel/pipe.c */
 extern u32 pipe_fh_is(u32 fh);
 extern u32 pipe_alloc(u32 *rfh, u32 *wfh);
@@ -345,7 +375,13 @@ u64 sys_open(u64 upath, u64 flags, u64 mode) {
         char target[PATH_KMAX];
         if (k_readlink(path, target, PATH_KMAX - 1) != (u64)(-1)) return (u64)(-40);
     }
-    if (fs.ext2_is_mnt_path(path)) {
+    if (kstr_eq(path, "/dev/fb0")) {
+        fh = drivers.fb_open();
+    } else if (kstr_eq(path, "/dev/input")) {
+        fh = input_open((u32)flags);
+    } else if (shm_is_path(path)) {
+        fh = shm_open(path, (u32)flags);
+    } else if (fs.ext2_is_mnt_path(path)) {
         if (!fs.ext2_mounted()) {
             return (u64)(-1);
         }
@@ -358,7 +394,13 @@ u64 sys_open(u64 upath, u64 flags, u64 mode) {
     }
     fd = sched_fd_alloc();
     if (fd == FD_BAD) {
-        if (fs.ext2_fh_is(fh)) {
+        if (drivers.fb_fh_is(fh)) {
+            drivers.fb_close(fh);
+        } else if (input_fh_is(fh)) {
+            input_close(fh);
+        } else if (shm_fh_is(fh)) {
+            shm_close(fh);
+        } else if (fs.ext2_fh_is(fh)) {
             fs.ext2_close(fh);
         } else {
             fs.fs_close(fh);
@@ -396,6 +438,12 @@ u64 sys_dup2(u64 oldfd, u64 newfd) {
         eventfd_retain(ofh);
     } else if (epoll_fh_is(ofh)) {
         epoll_retain(ofh);
+    } else if (drivers.fb_fh_is(ofh)) {
+        drivers.fb_retain(ofh);
+    } else if (input_fh_is(ofh)) {
+        input_retain(ofh);
+    } else if (shm_fh_is(ofh)) {
+        shm_retain(ofh);
     } else {
         fs.fs_file_retain(ofh);
     }
@@ -408,8 +456,14 @@ u64 sys_lseek(u64 fd, u64 off, u64 whence) {
     if (fh == FD_BAD) {
         return (u64)(-1);
     }
-    if (pipe_fh_is(fh) || sock_fh_is(fh)) {
+    if (pipe_fh_is(fh) || sock_fh_is(fh) || input_fh_is(fh)) {
         return (u64)(-1);
+    }
+    if (drivers.fb_fh_is(fh)) {
+        return drivers.fb_lseek(fh, off, (u32)whence);
+    }
+    if (shm_fh_is(fh)) {
+        return shm_lseek(fh, off, (u32)whence);
     }
     if (fs.ext2_fh_is(fh)) {
         return fs.ext2_lseek(fh, off, (u32)whence);
@@ -443,6 +497,46 @@ u64 sys_read_fd(u64 fd, u64 buf, u64 len) {
             }
         }
         return n;
+    }
+
+    if (input_fh_is(fh)) {
+        u64 want = len > IO_CHUNK ? IO_CHUNK : len;
+        u64 n;
+        if (want < 16 || !mem.as_user_range_ok(as, buf, want)) {
+            return (u64)(-22);
+        }
+        n = input_read(fh, kbuf, want);
+        if ((i64)n > 0) {
+            volatile char *u = (volatile char *)buf;
+            u64 i;
+            for (i = 0; i < n; i++) {
+                u[i] = kbuf[i];
+            }
+        }
+        return n;
+    }
+
+    if (drivers.fb_fh_is(fh) || shm_fh_is(fh)) {
+        u32 is_fb = drivers.fb_fh_is(fh);
+        while (done < len) {
+            u64 want = len - done;
+            u64 n;
+            u64 i;
+            if (want > IO_CHUNK) want = IO_CHUNK;
+            if (!mem.as_user_range_ok(as, buf + done, want)) {
+                return done != 0 ? done : (u64)(-1);
+            }
+            n = is_fb ? drivers.fb_read(fh, kbuf, want) : shm_read(fh, kbuf, want);
+            if (n == (u64)(-1)) return done != 0 ? done : (u64)(-1);
+            if (n == 0) break;
+            {
+                volatile char *u = (volatile char *)(buf + done);
+                for (i = 0; i < n; i++) u[i] = kbuf[i];
+            }
+            done += n;
+            if (n < want) break;
+        }
+        return done;
     }
 
     /* fd 0: serial console with canonical line discipline. */
@@ -545,6 +639,42 @@ u64 sys_write_fd(u64 fd, u64 buf, u64 len) {
         }
         n = eventfd_write(fh, kbuf, 8);
         return n;
+    }
+
+    if (input_fh_is(fh)) {
+        u64 want = len > IO_CHUNK ? IO_CHUNK : len;
+        u64 i;
+        if (want < 16 || !mem.as_user_range_ok(as, buf, want)) {
+            return (u64)(-22);
+        }
+        {
+            volatile char *u = (volatile char *)buf;
+            for (i = 0; i < want; i++) kbuf[i] = u[i];
+        }
+        return input_write(fh, kbuf, want);
+    }
+
+    if (drivers.fb_fh_is(fh) || shm_fh_is(fh)) {
+        u32 is_fb = drivers.fb_fh_is(fh);
+        while (done < len) {
+            u64 want = len - done;
+            u64 n;
+            u64 i;
+            if (want > IO_CHUNK) want = IO_CHUNK;
+            if (!mem.as_user_range_ok(as, buf + done, want)) {
+                return done != 0 ? done : (u64)(-1);
+            }
+            {
+                volatile char *u = (volatile char *)(buf + done);
+                for (i = 0; i < want; i++) kbuf[i] = u[i];
+            }
+            n = is_fb ? drivers.fb_write(fh, kbuf, want) : shm_write(fh, kbuf, want);
+            if (n == (u64)(-1)) return done != 0 ? done : (u64)(-1);
+            if (n == 0) break;
+            done += n;
+            if (n < want) break;
+        }
+        return done;
     }
 
     /* fd 1/2: serial console sink. Validate the whole user range first, then
@@ -674,13 +804,16 @@ u64 sys_pipe(u64 upipefd) {
  * Directory and working-directory syscalls
  * ------------------------------------------------------------------------- */
 
-/* int ftruncate(fd, length): resize a regular file (Ramfs or Ext2). */
+/* int ftruncate(fd, length): resize a regular file or shm object. */
 u64 sys_ftruncate(u64 fd, u64 length) {
     u32 fh = sched_fd_get((u32)fd);
     if (fh == FD_BAD) {
         return (u64)(-1);
     }
-    if (pipe_fh_is(fh) || sock_fh_is(fh)) {
+    if (shm_fh_is(fh)) {
+        return shm_ftruncate(fh, length) ? 0 : (u64)(-1);
+    }
+    if (pipe_fh_is(fh) || sock_fh_is(fh) || drivers.fb_fh_is(fh) || input_fh_is(fh)) {
         return (u64)(-1);
     }
     if (fs.ext2_fh_is(fh)) {
@@ -707,6 +840,9 @@ u64 sys_unlink(u64 upath) {
     char path[PATH_KMAX];
     if (!copy_user_path(path, upath)) {
         return (u64)(-1);
+    }
+    if (shm_is_path(path)) {
+        return shm_unlink(path) ? 0 : (u64)(-1);
     }
     if (fs.ext2_is_mnt_path(path)) {
         return fs.ext2_mounted() && fs.ext2_unlink(path) ? 0 : (u64)(-1);
@@ -935,6 +1071,18 @@ static u32 kstat_from_fh(u32 fh, char *k) {
     }
     if (sock_fh_is(fh)) {
         kstat_fill(k, (u64)fh, S_IFSOCK | 0x1B6, 0, 0, 1, 0, 0, 0);
+        return 1;
+    }
+    if (drivers.fb_fh_is(fh)) {
+        kstat_fill(k, (u64)fh, 0x2000u | 0x1B6u, drivers.fb_size_bytes(), (29u << 8) | 0u, 1, 0, 0, 0);
+        return 1;
+    }
+    if (input_fh_is(fh)) {
+        kstat_fill(k, (u64)fh, 0x2000u | 0x1B6u, 0, (13u << 8) | 0u, 1, 0, 0, 0);
+        return 1;
+    }
+    if (shm_fh_is(fh)) {
+        kstat_fill(k, (u64)fh, 0x8000u | 0x1B6u, shm_size(fh), 0, 1, 0, 0, 0);
         return 1;
     }
     if (fs.ext2_fh_is(fh)) {
@@ -1214,6 +1362,12 @@ u64 sys_fsync(u64 fd) {
  * take the target object's own (possibly sleeping) locks — never call them
  * while holding a spinlock. */
 u32 fd_ready_read(u32 fh) {
+    if (input_fh_is(fh)) {
+        return input_can_read(fh);
+    }
+    if (drivers.fb_fh_is(fh) || shm_fh_is(fh)) {
+        return 1;
+    }
     if (eventfd_fh_is(fh)) {
         return eventfd_can_read(fh);
     }
@@ -1230,6 +1384,9 @@ u32 fd_ready_read(u32 fh) {
 }
 
 u32 fd_ready_write(u32 fh) {
+    if (input_fh_is(fh) || drivers.fb_fh_is(fh) || shm_fh_is(fh)) {
+        return 1;
+    }
     if (eventfd_fh_is(fh)) {
         return eventfd_can_write(fh);
     }

@@ -21,6 +21,15 @@ extern u32 eventfd_retain(u32 fhzing);
 extern u32 epoll_retain(u32 fh);
 extern u32 eventfd_close(u32 fh);
 extern u32 epoll_close(u32 fh);
+extern u32 fb_fh_is(u32 fh);
+extern u32 fb_retain(u32 fh);
+extern u32 fb_close(u32 fh);
+extern u32 input_fh_is(u32 fh);
+extern u32 input_retain(u32 fh);
+extern u32 input_close(u32 fh);
+extern u32 shm_fh_is(u32 fh);
+extern u32 shm_retain(u32 fh);
+extern u32 shm_close(u32 fh);
 
 /* fs / Ext2 (externs avoid import fs re-parsing large Ext2 into sched). */
 extern u32 fs_console_fh(void);
@@ -2618,6 +2627,12 @@ static void fh_retain_backend(u32 fh) {
         eventfd_retain(fh);
     } else if (epoll_fh_is(fh)) {
         epoll_retain(fh);
+    } else if (fb_fh_is(fh)) {
+        fb_retain(fh);
+    } else if (input_fh_is(fh)) {
+        input_retain(fh);
+    } else if (shm_fh_is(fh)) {
+        shm_retain(fh);
     } else {
         fs_file_retain(fh);
     }
@@ -2635,6 +2650,12 @@ void sched_fh_close_backend(u32 fh) {
         eventfd_close(fh);
     } else if (epoll_fh_is(fh)) {
         epoll_close(fh);
+    } else if (fb_fh_is(fh)) {
+        fb_close(fh);
+    } else if (input_fh_is(fh)) {
+        input_close(fh);
+    } else if (shm_fh_is(fh)) {
+        shm_close(fh);
     } else {
         fs_close(fh);
     }

@@ -53,6 +53,12 @@ extern types.uint32_t (*as_oom_kill_hook)(types.uint32_t);
 extern types.uint32_t sched_oom_kill(types.uint32_t);
 
 extern void sched_wait_cancel_selftest(void);
+extern void input_init(void);
+extern void input_push_event(types.uint16_t type, types.uint16_t code, types.int32_t value);
+extern void shm_init(void);
+extern types.uint64_t shm_vma_fault_page(types.uint32_t shm_id, types.uint64_t off);
+extern void shm_vma_retain(types.uint32_t shm_id);
+extern void shm_vma_release(types.uint32_t shm_id);
 extern void slab_concurrent_selftest(void);
 extern void vm_concurrent_selftest(void);
 void kmain(types.uint64_t magic, types.uint64_t mbi_addr) {
@@ -141,13 +147,17 @@ void kmain(types.uint64_t magic, types.uint64_t mbi_addr) {
                 ticks_delta);
     }
 
-    /* I/O APIC: IRQ1 PS/2 keyboard -> 33, IRQ4 COM1 -> 36. */
+    /* I/O APIC: IRQ1 PS/2 kbd -> 33, IRQ4 COM1 -> 36, IRQ12 PS/2 mouse -> 44. */
+    input_init();
+    drivers.kbd_event_hook = &input_push_event;
     arch.ioapic_init();
     arch.ioapic_route_irq(1, 33);
     arch.ioapic_route_irq(4, 36);
+    arch.ioapic_route_irq(12, 44);
     drivers.kbd_init();
     drivers.uart_enable_rx_irq();
     kprintf("      [PASS] I/O APIC IRQ1 (kbd) -> 33, IRQ4 (COM1) -> 36 armed\n");
+    kprintf("      [PASS] I/O APIC IRQ12 (mouse) -> 44 armed\n");
     // Enable NXE and bring up the memory subsystem: the VMM toolchain comes
     // first so the PMM can extend the HHDM direct map (2 MiB pages allocated
     // through the first-gigabyte buddy) to cover all RAM above 1 GiB.
@@ -165,6 +175,11 @@ void kmain(types.uint64_t magic, types.uint64_t mbi_addr) {
     tsc_calibrate();
     tsc_vdso_init();
     as_vdso_phys_hook = &tsc_vdso_phys;
+    shm_init();
+    mem.as_shm_page_hook = &shm_vma_fault_page;
+    mem.as_shm_get_hook = &shm_vma_retain;
+    mem.as_shm_put_hook = &shm_vma_release;
+    drivers.fb_init();
     slab_selftest();
 
     // Virtual file system: inode/dentry/open-file core, Ramfs instance and

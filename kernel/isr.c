@@ -215,6 +215,17 @@ void isr_dispatch(struct trap_frame *f) {
         return;
     }
 
+    /* Vector 44: PS/2 mouse (ISA IRQ12) via I/O APIC. */
+    if (v == 44) {
+        drivers.mouse_irq();
+        arch.lapic_send_eoi();
+        if ((f->cs & 3) == 3) {
+            sched_check_signals_frame(&f->rip, &f->rflags, &f->rsp, &f->rdi,
+                                      &f->rax);
+        }
+        return;
+    }
+
     /* Vector 36: COM1 (ISA IRQ4) via I/O APIC. Drain UART RX, wake TTY. */
     if (v == 36) {
         drivers.uart_irq();

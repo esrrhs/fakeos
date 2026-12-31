@@ -28,6 +28,11 @@ extern u32 sched_current_pid(void);
 extern u32 sched_current_tid(void);
 extern void sched_set_clear_child_tid(u64 addr);
 extern u32 sched_fd_get(u32 idx);
+extern u32 fb_fh_is(u32 fh);
+extern u32 fb_mmap_params(u32 fh, u64 off, u64 alen, u64 *phys_out);
+extern u32 shm_fh_is(u32 fh);
+extern u32 shm_mmap_prepare(u32 fh, u64 off, u64 alen, u32 *shm_id_out);
+extern void shm_vma_release(u32 shm_id);
 extern u32 pipe_fh_is(u32 fh);
 extern u32 sock_fh_is(u32 fh);
 extern void sched_sleep(u64 chan);
@@ -178,6 +183,30 @@ u64 sys_mmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off) {
         fh = sched_fd_get((u32)(fd & 0xFFFFFFFFULL));
         if (fh == 0xFFFFFFFF || pipe_fh_is(fh) || sock_fh_is(fh)) {
             return (u64)(-1);
+        }
+        alen = (len + 0xFFF) & ~0xFFFULL;
+        if (alen == 0) {
+            return (u64)(-1);
+        }
+        if (fb_fh_is(fh)) {
+            u64 fb_pa = 0;
+            if (!shared || !fb_mmap_params(fh, off, alen, &fb_pa)) {
+                return (u64)(-1);
+            }
+            va = mem.as_mmap_mmio_h(as, req_addr, alen, (u32)prot, fb_pa, is_fixed);
+            return va == 0 ? (u64)(-1) : va;
+        }
+        if (shm_fh_is(fh)) {
+            u32 shm_id = 0;
+            if (!shared || !shm_mmap_prepare(fh, off, alen, &shm_id)) {
+                return (u64)(-1);
+            }
+            va = mem.as_mmap_shm_h(as, req_addr, alen, (u32)prot, shm_id, off, is_fixed);
+            if (va == 0) {
+                shm_vma_release(shm_id);
+                return (u64)(-1);
+            }
+            return va;
         }
         if (!fs.ext2_fh_is(fh) && !fs.fs_file_is_mmapable(fh)) {
             return (u64)(-1);         /* console/null/zero/dir */

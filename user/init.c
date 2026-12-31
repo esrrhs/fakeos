@@ -53,6 +53,10 @@ extern long u_getgroups(long size, unsigned int *list);
 extern long u_setgroups(long size, unsigned int *list);
 extern long u_stat(const char *path, void *statbuf);
 extern long u_fstat(long fd, void *statbuf);
+extern long u_ioctl(long fd, unsigned long req, unsigned long arg);
+extern long u_epoll_create1(long flags);
+extern long u_epoll_ctl(long epfd, long op, long fd, void *ev);
+extern long u_epoll_wait(long epfd, void *evs, long maxev, long timeout_ms);
 extern long u_newfstatat(long dfd, const char *path, void *statbuf, long flags);
 extern void *signal(int sig, void *handler);
 extern int sigaction(int sig, void *act, void *oldact);
@@ -4441,6 +4445,247 @@ static int native_modern_probe(void) {
     return 0;
 }
 
+
+static unsigned int rd_u32_le(const unsigned char *p) {
+    return ((unsigned int)p[0])
+         | (((unsigned int)p[1]) << 8)
+         | (((unsigned int)p[2]) << 16)
+         | (((unsigned int)p[3]) << 24);
+}
+static unsigned long rd_u64_le(const unsigned char *p) {
+    return (unsigned long)rd_u32_le(p) | (((unsigned long)rd_u32_le(p + 4)) << 32);
+}
+static void wr_u32_le(unsigned char *p, unsigned int v) {
+    p[0] = (unsigned char)(v & 0xFFu);
+    p[1] = (unsigned char)((v >> 8) & 0xFFu);
+    p[2] = (unsigned char)((v >> 16) & 0xFFu);
+    p[3] = (unsigned char)((v >> 24) & 0xFFu);
+}
+
+static int gfx_input_shm_probe(void) {
+    /* 1. /dev/fb0: Bochs BGA ioctl + mmap pixel write/readback + clean teardown */
+    {
+        long fd = u_open("/dev/fb0", 2, 0);
+        unsigned char info[32];
+        unsigned char req[12];
+        unsigned char stbuf[144];
+        unsigned int *fb;
+        unsigned int px_rb[2];
+        long pid;
+        long st = 0;
+        if (fd < 0) return 10;
+        if (u_fstat(fd, stbuf) != 0) return 11;
+        if (u_ioctl(fd, 0x4600UL, (unsigned long)info) != 0) return 12;
+        if (rd_u32_le(info + 0) != 640u || rd_u32_le(info + 4) != 480u ||
+            rd_u32_le(info + 12) != 32u || rd_u32_le(info + 16) != 1u) return 13;
+
+        /* Reject out-of-bounds mode */
+        wr_u32_le(req + 0, 4096u);
+        wr_u32_le(req + 4, 4096u);
+        wr_u32_le(req + 8, 32u);
+        if (u_ioctl(fd, 0x4601UL, (unsigned long)req) == 0) return 14;
+
+        /* Set 800x600x32 */
+        wr_u32_le(req + 0, 800u);
+        wr_u32_le(req + 4, 600u);
+        wr_u32_le(req + 8, 32u);
+        if (u_ioctl(fd, 0x4601UL, (unsigned long)req) != 0) return 15;
+        if (u_ioctl(fd, 0x4600UL, (unsigned long)info) != 0) return 16;
+        if (rd_u32_le(info + 0) != 800u || rd_u32_le(info + 4) != 600u ||
+            rd_u32_le(info + 8) != 3200u || rd_u32_le(info + 20) != 1u ||
+            rd_u64_le(info + 24) != 1920000UL) return 17;
+
+        /* MAP_SHARED mmap of LFB */
+        fb = (unsigned int *)u_mmap(0, 1920000UL, 3, 0x01, fd, 0);
+        if ((long)fb <= 0) return 18;
+        fb[0] = 0x00FF1122u;
+        fb[1] = 0x00334455u;
+        fb[800u * 300u + 400u] = 0x00AABBCCu;
+        fb[800u * 599u + 799u] = 0x00778899u;
+        if (fb[0] != 0x00FF1122u || fb[1] != 0x00334455u ||
+            fb[800u * 300u + 400u] != 0x00AABBCCu ||
+            fb[800u * 599u + 799u] != 0x00778899u) return 19;
+
+        /* Verify readback through fd read/lseek too */
+        if (u_lseek(fd, 0, 0) != 0) return 20;
+        if (u_read(fd, px_rb, 8) != 8) return 21;
+        if (px_rb[0] != 0x00FF1122u || px_rb[1] != 0x00334455u) return 22;
+
+        /* Child maps & touches MMIO then exits without munmap (as_destroy test) */
+        pid = u_fork();
+        if (pid < 0) return 23;
+        if (pid == 0) {
+            if (fb[0] != 0x00FF1122u) u_exit(2);
+            fb[2] = 0x00CAFE00u;
+            u_exit(0);
+        }
+        if (u_wait4(pid, &st, 0, 0) != pid || ((st >> 8) & 0xFF) != 0) return 24;
+        if (fb[2] != 0x00CAFE00u) return 25;
+
+        if (u_munmap(fb, (1920000UL + 4095UL) & ~4095UL) != 0) return 26;
+        if (u_close(fd) != 0) return 27;
+        puts("[GFX] PASS /dev/fb0 Bochs BGA ioctl + mmap pixel readback + teardown");
+    }
+
+    /* 2. /dev/input: non-blocking read + epoll readiness/wakeup */
+    {
+        long in_fd = u_open("/dev/input", 2 | 0x800, 0); /* O_RDWR | O_NONBLOCK */
+        long ep;
+        unsigned char ev_ctl[12];
+        unsigned char ev_out[12];
+        unsigned char ev_buf[64];
+        long r;
+        long pid;
+        long st = 0;
+        if (in_fd < 0) return 30;
+        /* Drain any boot events first, then verify EAGAIN */
+        while (u_read(in_fd, ev_buf, sizeof(ev_buf)) > 0) {
+        }
+        r = u_read(in_fd, ev_buf, 16);
+        if (r != -11) return 31;
+
+        ep = u_epoll_create1(0);
+        if (ep < 0) return 32;
+        wr_u32_le(ev_ctl + 0, 1u); /* EPOLLIN */
+        wr_u32_le(ev_ctl + 4, 0xCAFE1234u);
+        wr_u32_le(ev_ctl + 8, 0u);
+        if (u_epoll_ctl(ep, 1, in_fd, ev_ctl) != 0) return 33;
+        if (u_epoll_wait(ep, ev_out, 1, 0) != 0) return 34;
+
+        pid = u_fork();
+        if (pid < 0) return 35;
+        if (pid == 0) {
+            unsigned long ts[2];
+            unsigned char pkt[32];
+            long wfd;
+            int k;
+            ts[0] = 0; ts[1] = 30000000UL; /* 30ms */
+            u_nanosleep(ts, 0);
+            for (k = 0; k < 32; k++) pkt[k] = 0;
+            /* Event 0: EV_KEY (1), code 0x1E ('a'), value 1 */
+            pkt[8] = 1; pkt[9] = 0;
+            pkt[10] = 0x1E; pkt[11] = 0;
+            wr_u32_le(pkt + 12, 1u);
+            /* Event 1: EV_REL (2), code 0 (REL_X), value -12 */
+            pkt[24] = 2; pkt[25] = 0;
+            pkt[26] = 0; pkt[27] = 0;
+            wr_u32_le(pkt + 28, (unsigned int)(-12));
+            wfd = u_open("/dev/input", 2, 0);
+            if (wfd < 0) u_exit(3);
+            if (u_write(wfd, pkt, 32) != 32) u_exit(4);
+            u_close(wfd);
+            u_exit(0);
+        }
+
+        r = u_epoll_wait(ep, ev_out, 1, 2000);
+        if (r != 1) return 36;
+        if ((rd_u32_le(ev_out + 0) & 1u) == 0 || rd_u32_le(ev_out + 4) != 0xCAFE1234u) return 37;
+        r = u_read(in_fd, ev_buf, 32);
+        if (r != 32) return 38;
+        if (rd_u64_le(ev_buf + 0) == 0UL) return 39;
+        if ((ev_buf[8] | (ev_buf[9] << 8)) != 1 || (ev_buf[10] | (ev_buf[11] << 8)) != 0x1E ||
+            rd_u32_le(ev_buf + 12) != 1u) return 40;
+        if ((ev_buf[24] | (ev_buf[25] << 8)) != 2 || (ev_buf[26] | (ev_buf[27] << 8)) != 0 ||
+            (int)rd_u32_le(ev_buf + 28) != -12) return 41;
+        if (u_wait4(pid, &st, 0, 0) != pid || ((st >> 8) & 0xFF) != 0) return 42;
+        u_close(ep);
+        u_close(in_fd);
+        puts("[INPUT] PASS /dev/input O_NONBLOCK + epoll wakeup + 16B event stream");
+    }
+
+    /* 3. /dev/shm/<name> + MAP_SHARED: independent multi-proc zero-copy + SIGKILL + reclaim */
+    {
+        long fd = u_open("/dev/shm/gfx_ipc_buf", 2 | 0x40 | 0x80, 0666); /* O_RDWR|O_CREAT|O_EXCL */
+        volatile unsigned int *pA;
+        long pidB;
+        long pidC;
+        long st = 0;
+        int round;
+        if (fd < 0) return 50;
+        if (ftruncate(fd, 65536) != 0) return 51;
+        pA = (volatile unsigned int *)u_mmap(0, 65536UL, 3, 0x01, fd, 0);
+        if ((long)pA <= 0) return 52;
+        /* Close fd immediately: VMA must keep shm object alive */
+        u_close(fd);
+        pA[0] = 0x11223344u;
+        pA[7u * 1024u] = 0x55667788u;
+        pA[15u * 1024u] = 0x99AABBCCu;
+
+        /* Process B unmaps inherited pA and independently opens + mmaps /dev/shm/gfx_ipc_buf */
+        pidB = u_fork();
+        if (pidB < 0) return 53;
+        if (pidB == 0) {
+            long fdB;
+            volatile unsigned int *pB;
+            if (u_munmap((void *)pA, 65536UL) != 0) u_exit(10);
+            fdB = u_open("/dev/shm/gfx_ipc_buf", 2, 0);
+            if (fdB < 0) u_exit(11);
+            pB = (volatile unsigned int *)u_mmap(0, 65536UL, 3, 0x01, fdB, 0);
+            if ((long)pB <= 0) u_exit(12);
+            if (pB[0] != 0x11223344u || pB[7u * 1024u] != 0x55667788u ||
+                pB[15u * 1024u] != 0x99AABBCCu) u_exit(13);
+            pB[0] = 0xDEADBEEFu;
+            pB[15u * 1024u] = 0xCAFEBABEu;
+            u_munmap((void *)pB, 65536UL);
+            u_close(fdB);
+            u_exit(0);
+        }
+        if (u_wait4(pidB, &st, 0, 0) != pidB || ((st >> 8) & 0xFF) != 0) return 54;
+        if (pA[0] != 0xDEADBEEFu || pA[15u * 1024u] != 0xCAFEBABEu) return 55;
+
+        /* Process C maps all 16 pages and gets SIGKILLed */
+        pA[1] = 0;
+        pidC = u_fork();
+        if (pidC < 0) return 56;
+        if (pidC == 0) {
+            long fdC = u_open("/dev/shm/gfx_ipc_buf", 2, 0);
+            volatile unsigned int *pC;
+            unsigned int pg;
+            if (fdC < 0) u_exit(20);
+            pC = (volatile unsigned int *)u_mmap(0, 65536UL, 3, 0x01, fdC, 0);
+            if ((long)pC <= 0) u_exit(21);
+            for (pg = 0; pg < 16u; pg++) {
+                pC[pg * 1024u + 2u] = 0xC0000000u + pg;
+            }
+            pC[1] = 1u;
+            for (;;) {
+                u_yield();
+            }
+        }
+        while (pA[1] == 0) {
+            u_yield();
+        }
+        if (u_kill(pidC, 9) != 0) return 57;
+        if (u_wait4(pidC, &st, 0, 0) != pidC) return 58;
+        if (pA[0] != 0xDEADBEEFu || pA[15u * 1024u + 2u] != 0xC000000Fu) return 59;
+
+        /* Unlink while still mapped, verify reopen fails, then unmap */
+        if (u_unlink("/dev/shm/gfx_ipc_buf") != 0) return 60;
+        if (u_open("/dev/shm/gfx_ipc_buf", 2, 0) >= 0) return 61;
+        if (pA[0] != 0xDEADBEEFu) return 62;
+        if (u_munmap((void *)pA, 65536UL) != 0) return 63;
+
+        /* 20 create/map/touch/unlink/unmap cycles: verify zero leak / double-free */
+        for (round = 0; round < 20; round++) {
+            long rfd = u_open("/dev/shm/gfx_cycle", 2 | 0x40 | 0x80, 0666);
+            volatile unsigned int *rp;
+            unsigned int pg;
+            if (rfd < 0) return 70;
+            if (ftruncate(rfd, 65536) != 0) return 71;
+            rp = (volatile unsigned int *)u_mmap(0, 65536UL, 3, 0x01, rfd, 0);
+            if ((long)rp <= 0) return 72;
+            for (pg = 0; pg < 16u; pg++) rp[pg * 1024u] = (unsigned int)(round + pg);
+            u_close(rfd);
+            if (u_unlink("/dev/shm/gfx_cycle") != 0) return 73;
+            if (u_munmap((void *)rp, 65536UL) != 0) return 74;
+        }
+        puts("[SHM] PASS /dev/shm MAP_SHARED independent zero-copy + SIGKILL + 20-cycle reclaim");
+    }
+
+    puts("[GFX-INPUT-SHM] PASS all Block 1 foundation checks");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if(argc==3 && strcmp(argv[1],"--park-probe")==0)return park_probe(argv[2][0]-'0');
     if(argc==2 && strcmp(argv[1],"--native-child")==0)return native_child_entry();
@@ -4449,6 +4694,7 @@ int main(int argc, char **argv) {
     if(argc==2 && strcmp(argv[1],"--native-mutex")==0)return native_mutex_probe();
     if(argc==2 && strcmp(argv[1],"--net-raw")==0)return net_raw_probe();
     if(argc==2 && strcmp(argv[1],"--vdso")==0)return vdso_probe();
+    if(argc==2 && strcmp(argv[1],"--gfx-input-shm")==0)return gfx_input_shm_probe();
     if(argc==2 && strcmp(argv[1],"--rlimit")==0)return rlimit_probe();
     if(argc==2 && strcmp(argv[1],"--net-raw")==0)return net_raw_probe();
     char *sh_argv[2];

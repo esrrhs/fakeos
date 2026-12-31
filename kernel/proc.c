@@ -371,8 +371,18 @@ u64 sys_getsid(u64 pid) {
 /* ioctl(2) TTY: TIOCGPGRP / TIOCSPGRP / TCGETS / TCSETS / TIOCGWINSZ.
  * TCGETS/TCSETS read/write real termios (ICANON/ECHO/ISIG/c_cc).
  * TIOCGWINSZ returns fixed VGA 80x25 (no SIGWINCH). */
+extern u32 sched_fd_get(u32 idx);
+extern u32 fb_fh_is(u32 fh);
+extern u64 fb_ioctl(u32 fh, u64 req, u64 arg, u64 as);
+
 u64 sys_ioctl(u64 fd, u64 req, u64 arg) {
     u64 as = sched_current_as_h();
+    {
+        u32 fh = sched_fd_get((u32)fd);
+        if (fh != 0xFFFFFFFFu && fb_fh_is(fh)) {
+            return fb_ioctl(fh, req, arg, as);
+        }
+    }
     enum {
         TCGETS_R = 0x5401,
         TCSETS_R = 0x5402,
