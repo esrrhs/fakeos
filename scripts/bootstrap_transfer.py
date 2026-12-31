@@ -86,6 +86,24 @@ def load_bootstrap_modules():
     return modules
 
 
+def load_lua_kernel_modules():
+    """Parse user/kbuild.c's lua_modules[] manifest and validate on-disk .lua sources."""
+    source = Path("user/kbuild.c").read_text()
+    block = re.search(r"static const struct mod_entry lua_modules\[\]\s*=\s*\{(.*?)\n\};", source, re.S)
+    if block is None:
+        return []
+    lua_mods = re.findall(r'\{\s*"(\w+)"\s*,\s*"(\w+)"\s*\}', block[1])
+    all_mods = set(load_bootstrap_modules())
+    for pkg, name in lua_mods:
+        if (pkg, name) not in all_mods:
+            raise ValueError(f"lua_modules entry {pkg}/{name} missing from modules[]")
+        if not Path(pkg, f"{name}.lua").is_file():
+            raise ValueError(f"missing Fakelua kernel source {pkg}/{name}.lua")
+        if Path(pkg, f"{name}.c").exists():
+            raise ValueError(f"stale legacy C source {pkg}/{name}.c still present")
+    return lua_mods
+
+
 def expected_kernel_module_count():
     """Number of C modules the in-OS rebuild must account for, byte-identical."""
     return len(load_bootstrap_modules())

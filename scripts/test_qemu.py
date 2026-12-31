@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 from bootstrap_transfer import (capture_dump, decode_dumpbin,
-                                dump_transfer_budget, expected_kernel_module_count,
+                                dump_transfer_budget, expected_kernel_module_count, load_lua_kernel_modules,
                                 prepare_reference_image)
 
 KERNEL = "build/fakeos.elf"
@@ -562,6 +562,8 @@ def run_checks(disk):
         "[kbuild] truncated object rejected cleanly",
         "[kbuild] identical kernel/kmain.o",
         "[kbuild] identical flrt/flrt.o",
+        *[f"[kbuild] flc {p}/{n}.lua -> {p}/{n}.c" for p, n in load_lua_kernel_modules()],
+        *[f"[kbuild] identical {p}/{n}.o" for p, n in load_lua_kernel_modules()],
         # every kernel module recompiled by the in-OS compiler matches the
         # host reference object byte-for-byte. Count comes from kbuild.c and
         # the Makefile C-object list, not a stale hardcoded 43.

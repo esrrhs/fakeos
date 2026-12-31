@@ -38,6 +38,8 @@ STAGE=$(cd "$STAGE" && pwd)
 # seed FCC (never CMake/cc, never copy the seed binary into place).
 mkdir -p "$STAGE/bin"
 FAKECC_SRC="$FAKECC_SRC" FCC="${FCC:-}" bash "$SCRIPT_DIR/m5_build_fakecc.sh" "$STAGE/bin/fakecc"
+# Stage native static Fakelua compiler (/bin/flc) for in-OS .lua -> .c rebuild.
+cp "$BUILD/host/flc" "$STAGE/bin/flc"
 
 # Publish the extra CFLAGS this embedded fakecc understands. Multi-target
 # builds accept --target; upstream master's single-backend compiler emits
@@ -89,10 +91,14 @@ open(p, "w").write(s3)
 PYEOF
 fi
 
-# Kernel C sources, preserving package directories.
+# Kernel C and Fakelua (.lua) sources, preserving package directories.
+# Note: generated .c for .lua modules is NOT pre-staged in /src; inside fakeos,
+# /bin/kbuild invokes /bin/flc to generate /src/<pkg>/<name>.c live from .lua!
 for pkg in flrt types arch drivers kernel mem fs; do
     mkdir -p "$STAGE/src/$pkg"
-    cp "$ROOT/$pkg"/*.c "$STAGE/src/$pkg/"
+    for f in "$ROOT/$pkg"/*.c "$ROOT/$pkg"/*.lua; do
+        [ -e "$f" ] && cp "$f" "$STAGE/src/$pkg/"
+    done
 done
 
 # In-OS demo source.
@@ -112,16 +118,21 @@ cp "$ROOT/user/progs/net_check.c" "$STAGE/src/net_check.c"
 # Trial-compile the whole tree with the chosen producer first and commit to a
 # single source afterwards. Probing one file is not enough.
 M5_S0="${M5_S0:-$STAGE/bin/fakecc}"
-M5_SRCS=$(find "$STAGE/src" -name '*.c' ! -path '*/runtime/*' ! -name 'ping.c' | sort)
+M5_PKG_ROOT="$BUILD/pkg"
+M5_SRCS=$( { find "$STAGE/src" -name '*.c' ! -path '*/runtime/*' ! -name 'ping.c'; find "$BUILD/gen" -name '*.c' 2>/dev/null || true; } | sort )
 M5_S0_OK=0
 if [ -n "$M5_S0" ] && [ -x "$M5_S0" ]; then
     M5_PROBE=$(mktemp -d)
     stage0_ok=1
     while IFS= read -r src; do
-        rel=${src#"$STAGE/src/"}
+        case "$src" in
+            "$STAGE/src/"*) rel=${src#"$STAGE/src/"} ;;
+            "$BUILD/gen/"*) rel=${src#"$BUILD/gen/"} ;;
+            *) rel=$(basename "$src") ;;
+        esac
         out_rel=$(dirname "$rel")/$(basename "$rel" .c).o
         mkdir -p "$M5_PROBE/$(dirname "$out_rel")"
-        if ! ( cd "$ROOT" && FAKECC_PKG="$ROOT" \
+        if ! ( cd "$ROOT" && FAKECC_PKG="$M5_PKG_ROOT" \
                    "$M5_S0" -O0 $REF_TARGET_FLAG \
                    -c "$src" -o "$M5_PROBE/$out_rel" ) >/dev/null 2>&1; then
             echo "ref-compiler cannot compile $rel; using build/*.o as reference" >&2
@@ -146,7 +157,11 @@ EOF
     rm -rf "$M5_PROBE"
 fi
 while IFS= read -r src; do
-    rel=${src#"$STAGE/src/"}
+    case "$src" in
+        "$STAGE/src/"*) rel=${src#"$STAGE/src/"} ;;
+        "$BUILD/gen/"*) rel=${src#"$BUILD/gen/"} ;;
+        *) rel=$(basename "$src") ;;
+    esac
     n=$(basename "$rel" .c)
     out_rel=$(dirname "$rel")/$n.o
     # When the chosen ref compiler handled the tree the trial objects are already in place.
@@ -161,7 +176,7 @@ while IFS= read -r src; do
         # them here with the seed compiler so /ref still carries a valid host
         # reference object for the in-OS kbuild comparison. Use the same seed
         # compiler (FCC) that produced the other build/*.o references.
-        ( cd "$ROOT" && FAKECC_PKG="$ROOT" \
+        ( cd "$ROOT" && FAKECC_PKG="$M5_PKG_ROOT" \
               "${FCC:-fakecc}" -O0 $REF_TARGET_FLAG \
               -c "$src" -o "$STAGE/ref/$out_rel" ) >/dev/null 2>&1 || {
             echo "m5_stage: cannot produce reference object for $rel (no build/$n.o and seed compile failed)" >&2

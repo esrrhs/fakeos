@@ -9,7 +9,7 @@ export PATH := $(PATH):$(CURDIR)/tools/bin
 # Toolchain configuration (Auto-detect cross-compiler or native Linux/macOS tools)
 # Prefer sibling ../fakecc/build/fakecc, then local /tmp/fakecc-prefix/bin/fakecc, else PATH.
 FCC       ?= $(shell for f in '$(CURDIR)/../fakecc/build/fakecc' '/tmp/fakecc-prefix/bin/fakecc'; do if [ -x "$$f" ]; then echo "$$f"; exit 0; fi; done; which fakecc 2>/dev/null || echo fakecc)
-LUA_BOOT  ?= $(shell which lua 2>/dev/null || echo lua)
+LUA_BOOT  ?= $(shell which lua 2>/dev/null || which lua5.4 2>/dev/null || echo lua)
 NASM      ?= $(shell which nasm 2>/dev/null || echo nasm)
 QEMU      ?= $(shell which qemu-system-x86_64 2>/dev/null || echo '$(CURDIR)/tools/bin/qemu-system-x86_64')
 
@@ -63,6 +63,17 @@ USE_FAKECC_ASM ?= 1
 FAKECC_LINK    ?= 1
 # Assemble boot.asm / ap_tramp.asm with fakecc NASM-subset (-f elf64 / -f bin).
 FAKECC_BOOT_BIN ?= 1
+
+# Fakelua bare-metal compiler (flc) and generated kernel C sources
+FLC_BIN       := $(BUILD_DIR)/host/flc
+FLC_SRCS      := $(wildcard flc/*.lua) tools/flc_boot.lua tools/build_flc.sh \
+                 flrt/flrt.c flrt_os/flrt_os.c arch/x86_64/setjmp.S
+PKG_ROOT      := $(BUILD_DIR)/pkg
+PKG_STAMP     := $(PKG_ROOT)/.ready
+LUA_GEN_SRCS  := $(BUILD_DIR)/gen/arch/ioapic.c \
+                 $(BUILD_DIR)/gen/drivers/uart.c \
+                 $(BUILD_DIR)/gen/drivers/vga.c
+KERNEL_C_SRCS := $(wildcard flrt/*.c types/*.c arch/*.c drivers/*.c kernel/*.c mem/*.c fs/*.c)
 
 # Milestone 5 staging tree (in-OS compiler, kernel sources, reference objects).
 M5STAGE := $(BUILD_DIR)/m5stage
@@ -358,7 +369,7 @@ M5_REF_DEPS := $(filter-out $(BUILD_DIR)/userblob.o $(M5OBJ),$(OBJS))
 
 # m5blob incbins the staged tree AND the current userblob (the rebuilt
 # kernel must keep an equivalent userspace); userblob must be rebuilt first.
-$(M5ASM): $(M5_REF_DEPS) $(BUILD_DIR)/userblob.o user/progs/ping.c \
+$(M5ASM): $(M5_REF_DEPS) $(BUILD_DIR)/userblob.o $(FLC_BIN) $(LUA_GEN_SRCS) $(PKG_STAMP) user/progs/ping.c \
 	user/progs/dirent_check.c user/progs/clock_check.c user/progs/net_check.c \
 	tools/m5_stage.sh tools/m5_build_fakecc.sh
 	@mkdir -p $(M5STAGE)
@@ -374,229 +385,266 @@ $(M5OBJ): $(M5ASM)
 	@$(NASM) $(NASMFLAGS) -o $@ $<
 endif
 
+# Native static `flc` compiler (Stage 0 -> Stage 1)
+$(FLC_BIN): $(FLC_SRCS)
+	@echo "  [FLC-BOOT] $@"
+	@FCC='$(FCC)' LUA_BOOT='$(LUA_BOOT)' bash tools/build_flc.sh $@
+
+# Kernel modules written in Fakelua (--mode=kernel -> fakecc C)
+$(BUILD_DIR)/gen/arch/ioapic.c: arch/ioapic.lua $(FLC_BIN)
+	@mkdir -p $(BUILD_DIR)/gen/arch
+	@echo "  [FLC]     $< -> $@"
+	@$(FLC_BIN) --mode=kernel --c-pkg=arch -c $< -o $@
+
+$(BUILD_DIR)/gen/drivers/uart.c: drivers/uart.lua $(FLC_BIN)
+	@mkdir -p $(BUILD_DIR)/gen/drivers
+	@echo "  [FLC]     $< -> $@"
+	@$(FLC_BIN) --mode=kernel --c-pkg=drivers -c $< -o $@
+
+$(BUILD_DIR)/gen/drivers/vga.c: drivers/vga.lua $(FLC_BIN)
+	@mkdir -p $(BUILD_DIR)/gen/drivers
+	@echo "  [FLC]     $< -> $@"
+	@$(FLC_BIN) --mode=kernel --c-pkg=drivers -c $< -o $@
+
+# Merged package search root so fakecc `import drivers;` / `import arch;`
+# sees both remaining hand-written .c files and flc-generated .c files.
+$(PKG_STAMP): $(LUA_GEN_SRCS) $(KERNEL_C_SRCS)
+	@rm -rf $(PKG_ROOT)
+	@mkdir -p $(PKG_ROOT)
+	@for p in flrt flrt_os types kernel mem fs; do \
+		ln -s '$(ROOT_DIR)'/$$p $(PKG_ROOT)/$$p; \
+	done
+	@for p in arch drivers; do \
+		mkdir -p $(PKG_ROOT)/$$p; \
+		for f in '$(ROOT_DIR)'/$$p/*.c; do [ -e "$$f" ] && ln -s "$$f" $(PKG_ROOT)/$$p/; done; \
+		for f in '$(ROOT_DIR)'/$(BUILD_DIR)/gen/$$p/*.c; do [ -e "$$f" ] && ln -s "$$f" $(PKG_ROOT)/$$p/; done; \
+	done
+	@touch $@
+
 # C objects compiled with fakecc
-$(BUILD_DIR)/flrt.o: flrt/flrt.c
+$(BUILD_DIR)/flrt.o: flrt/flrt.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/types.o: types/types.c
+$(BUILD_DIR)/types.o: types/types.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/arch.o: arch/arch.c
+$(BUILD_DIR)/arch.o: arch/arch.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/gdt.o: arch/gdt.c
+$(BUILD_DIR)/gdt.o: arch/gdt.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/idt.o: arch/idt.c
+$(BUILD_DIR)/idt.o: arch/idt.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/lapic.o: arch/lapic.c
+$(BUILD_DIR)/lapic.o: arch/lapic.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/smp.o: arch/smp.c
+$(BUILD_DIR)/smp.o: arch/smp.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/ioapic.o: arch/ioapic.c
+$(BUILD_DIR)/ioapic.o: $(BUILD_DIR)/gen/arch/ioapic.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/uart.o: drivers/uart.c
+$(BUILD_DIR)/uart.o: $(BUILD_DIR)/gen/drivers/uart.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/kbd.o: drivers/kbd.c
+$(BUILD_DIR)/kbd.o: drivers/kbd.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/vga.o: drivers/vga.c
+$(BUILD_DIR)/vga.o: $(BUILD_DIR)/gen/drivers/vga.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/pci.o: drivers/pci.c
+$(BUILD_DIR)/pci.o: drivers/pci.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/virtio_blk.o: drivers/virtio_blk.c
+$(BUILD_DIR)/virtio_blk.o: drivers/virtio_blk.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/virtio_net.o: drivers/virtio_net.c
+$(BUILD_DIR)/virtio_net.o: drivers/virtio_net.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/ata.o: drivers/ata.c
+$(BUILD_DIR)/ata.o: drivers/ata.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/ahci.o: drivers/ahci.c
+$(BUILD_DIR)/ahci.o: drivers/ahci.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/blk.o: drivers/blk.c
+$(BUILD_DIR)/blk.o: drivers/blk.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/kprintf.o: kernel/kprintf.c
+$(BUILD_DIR)/kprintf.o: kernel/kprintf.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/isr.o: kernel/isr.c
+$(BUILD_DIR)/isr.o: kernel/isr.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/pmm.o: mem/pmm.c
+$(BUILD_DIR)/pmm.o: mem/pmm.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/vmm.o: mem/vmm.c
+$(BUILD_DIR)/vmm.o: mem/vmm.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/slab.o: mem/slab.c
+$(BUILD_DIR)/slab.o: mem/slab.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/as.o: mem/as.c
+$(BUILD_DIR)/as.o: mem/as.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/ramfs.o: fs/ramfs.c
+$(BUILD_DIR)/ramfs.o: fs/ramfs.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/dirent.o: fs/dirent.c
+$(BUILD_DIR)/dirent.o: fs/dirent.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/ext2.o: fs/ext2.c
+$(BUILD_DIR)/ext2.o: fs/ext2.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/sched.o: kernel/sched.c
+$(BUILD_DIR)/sched.o: kernel/sched.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/native.o: kernel/native.c
+$(BUILD_DIR)/native.o: kernel/native.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/natcap.o: kernel/natcap.c
+$(BUILD_DIR)/natcap.o: kernel/natcap.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/tsc.o: kernel/tsc.c
+$(BUILD_DIR)/tsc.o: kernel/tsc.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/proctest.o: kernel/proctest.c
+$(BUILD_DIR)/proctest.o: kernel/proctest.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/syscall.o: kernel/syscall.c
+$(BUILD_DIR)/syscall.o: kernel/syscall.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/sysfile.o: kernel/sysfile.c
+$(BUILD_DIR)/sysfile.o: kernel/sysfile.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/tty.o: kernel/tty.c
+$(BUILD_DIR)/tty.o: kernel/tty.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/sysproc.o: kernel/sysproc.c
+$(BUILD_DIR)/sysproc.o: kernel/sysproc.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/proc.o: kernel/proc.c
+$(BUILD_DIR)/proc.o: kernel/proc.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/pipe.o: kernel/pipe.c
+$(BUILD_DIR)/pipe.o: kernel/pipe.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/epoll.o: kernel/epoll.c
+$(BUILD_DIR)/epoll.o: kernel/epoll.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/net.o: kernel/net.c
+$(BUILD_DIR)/net.o: kernel/net.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/uproc.o: kernel/uproc.c
+$(BUILD_DIR)/uproc.o: kernel/uproc.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/rootfs.o: kernel/rootfs.c
+$(BUILD_DIR)/rootfs.o: kernel/rootfs.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/vfstest.o: kernel/vfstest.c
+$(BUILD_DIR)/vfstest.o: kernel/vfstest.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/memtest.o: kernel/memtest.c
+$(BUILD_DIR)/memtest.o: kernel/memtest.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/kmain.o: kernel/kmain.c
+$(BUILD_DIR)/kmain.o: kernel/kmain.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
-	@FAKECC_PKG='$(ROOT_DIR)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
 # Run automated test
 test: build
+	@FCC='$(FCC)' LUA_BOOT='$(LUA_BOOT)' PYTHONUNBUFFERED=1 python3 scripts/test_flc_bootstrap.py
 	@FCC='$(FCC)' PYTHONUNBUFFERED=1 python3 scripts/test_host_units.py
 	@PYTHONUNBUFFERED=1 python3 scripts/test_native_objects.py
 	@PYTHONUNBUFFERED=1 python3 scripts/test_native_caps.py

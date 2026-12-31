@@ -122,6 +122,16 @@ static const struct mod_entry modules[] = {
     { "kernel",  "kmain" }
 };
 
+/* Kernel modules written in Fakelua (.lua), compiled in-OS by /bin/flc
+ * (--mode=kernel) to /src/<pkg>/<name>.c before /bin/fakecc compiles all
+ * kernel modules. */
+static const struct mod_entry lua_modules[] = {
+    { "arch",    "ioapic" },
+    { "drivers", "uart" },
+    { "drivers", "vga" }
+};
+
+
 /* fork/execve a child and reap it; returns the child's exit status
  * (0..255) or -1 on failure. */
 static long run_child(const char *path, char **argv) {
@@ -228,6 +238,60 @@ int main(void) {
     if (run_child("/tmp/vma_io_check", vma_run) != 0) {
         puts("[kbuild] FAIL VMA I/O regression");
         return 1;
+    }
+
+    /* Stage b: compile Fakelua (.lua) kernel modules inside fakeos via /bin/flc
+     * into /src/<pkg>/<name>.c before /bin/fakecc builds all kernel objects. */
+    {
+        unsigned long nlua = sizeof(lua_modules) / sizeof(lua_modules[0]);
+        for (unsigned long i = 0; i < nlua; i++) {
+            const char *pkg = lua_modules[i].pkg;
+            const char *nm = lua_modules[i].name;
+            char luasrc[72];
+            char cgen[72];
+            char cpkg[40];
+            memset(luasrc, 0, 72);
+            memset(cgen, 0, 72);
+            memset(cpkg, 0, 40);
+            build_path(luasrc, "/src/", pkg, "/");
+            {
+                unsigned long k = strlen(luasrc);
+                unsigned long j;
+                for (j = 0; nm[j]; j++) { luasrc[k++] = nm[j]; }
+                luasrc[k++] = '.';
+                luasrc[k++] = 'l';
+                luasrc[k++] = 'u';
+                luasrc[k++] = 'a';
+                luasrc[k] = 0;
+            }
+            build_path(cgen, "/src/", pkg, "/");
+            {
+                unsigned long k = strlen(cgen);
+                unsigned long j;
+                for (j = 0; nm[j]; j++) { cgen[k++] = nm[j]; }
+                cgen[k++] = '.';
+                cgen[k++] = 'c';
+                cgen[k] = 0;
+            }
+            build_path(cpkg, "--c-pkg=", pkg, "");
+
+            char *flc_argv[7];
+            flc_argv[0] = "/bin/flc";
+            flc_argv[1] = "--mode=kernel";
+            flc_argv[2] = cpkg;
+            flc_argv[3] = luasrc;
+            flc_argv[4] = "-o";
+            flc_argv[5] = cgen;
+            flc_argv[6] = 0;
+            st = run_child("/bin/flc", flc_argv);
+            if (st != 0) {
+                printf("[kbuild] FAIL flc %s/%s.lua exit=%d\n",
+                        (long)pkg, (long)nm, st);
+                return 1;
+            }
+            printf("[kbuild] flc %s/%s.lua -> %s/%s.c\n",
+                    (long)pkg, (long)nm, (long)pkg, (long)nm);
+        }
     }
 
     unsigned long nmod = sizeof(modules) / sizeof(modules[0]);

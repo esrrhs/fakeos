@@ -41,6 +41,7 @@ def find_lua():
         "/usr/local/bin/lua",
         "/usr/bin/lua",
         shutil.which("lua") or "",
+        shutil.which("lua5.4") or "",
     ]:
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand

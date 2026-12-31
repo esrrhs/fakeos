@@ -36,7 +36,8 @@ jobs:
             binutils-x86-64-linux-gnu \
             build-essential \
             cmake \
-            python3
+            python3 \
+            lua5.4
 
       - name: Build and install fakecc toolchain
         run: |
