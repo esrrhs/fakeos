@@ -103,14 +103,17 @@ enum {
 
     FH_SOCK_BASE  = 0x20000000u,
     FD_BAD        = 0xFFFFFFFF,
-    MAX_SOCKS     = 16,
+    MAX_SOCKS     = 48,
     SOCK_RXQ      = 8,
     UDP_MAX_PAYLOAD = 1400,
     TCP_HDR       = 20,
     TCP_MAX_PAYLOAD = 1360,
     LOOPBACK_IP   = 0x7F000001u, /* 127.0.0.1 */
-    TCP_RX_CAP    = 2048,
-    TCP_BACKLOG   = 4,
+    TCP_RX_CAP    = 16384,
+    TCP_BACKLOG   = 16,
+    SOCK_NONBLOCK_F = 0x800,
+    SOCK_CLOEXEC_F  = 0x80000,
+    MSG_DONTWAIT_F  = 0x40,
     SOCKADDR_IN_LEN = 16,
     EPHEMERAL_BASE = 49152,
     EPHEMERAL_MAX  = 65535,
@@ -185,6 +188,9 @@ struct sock {
     u32 shut_rd;       /* shutdown(SHUT_RD): discard further RX */
     u32 shut_wr;       /* shutdown(SHUT_WR): no more TX / send FIN */
     u32 reuseaddr;     /* SO_REUSEADDR hint (bind helper) */
+    u32 nonblock;      /* SOCK_NONBLOCK / O_NONBLOCK */
+    u32 peer_win;      /* peer advertised TCP receive window */
+    u32 so_error;      /* pending async socket error (SO_ERROR) */
     /* Retransmit of last unacked segment (SYN or data). */
     u32 rexmit_due;    /* elapsed-clock deadline; 0 = idle */
     u32 rexmit_seq;
@@ -1610,6 +1616,8 @@ static void tcp_input(u32 src_ip, u32 dst_ip, const u8 *tcp, u32 len) {
         child->snd_una = child->iss;
         child->irs = seq;
         child->rcv_nxt = seq + 1;
+        child->peer_win = get16(tcp + 14);
+        if (child->peer_win == 0) child->peer_win = TCP_RX_CAP;
         child->tcp_state = TCPS_SYN_RCVD;
         /* SYN consumes iss; peer's ACK must see snd_nxt == iss+1 even when
          * the SYN-ACK is delivered synchronously on loopback. */
@@ -1627,6 +1635,8 @@ static void tcp_input(u32 src_ip, u32 dst_ip, const u8 *tcp, u32 len) {
             sk->rcv_nxt = seq + 1;
             sk->snd_una = ack;
             sk->snd_nxt = ack;
+            sk->peer_win = get16(tcp + 14);
+            if (sk->peer_win == 0) sk->peer_win = TCP_RX_CAP;
             sk->tcp_state = TCPS_ESTABLISHED;
             sk->connected = 1;
             tcp_clear_rexmit(sk);
@@ -1634,6 +1644,7 @@ static void tcp_input(u32 src_ip, u32 dst_ip, const u8 *tcp, u32 len) {
                        sk->snd_nxt, sk->rcv_nxt, TCPF_ACK, 0, 0);
             sock_wake(sk);
         } else if (flags & TCPF_RST) {
+            sk->so_error = 111; /* ECONNREFUSED */
             sk->tcp_state = TCPS_CLOSED;
             tcp_clear_rexmit(sk);
             sock_wake(sk);
@@ -1649,6 +1660,9 @@ static void tcp_input(u32 src_ip, u32 dst_ip, const u8 *tcp, u32 len) {
         if ((flags & TCPF_ACK) && ack == sk->snd_nxt) {
             sk->tcp_state = TCPS_ESTABLISHED;
             sk->snd_una = ack;
+            sk->peer_win = get16(tcp + 14);
+            if (sk->peer_win == 0) sk->peer_win = TCP_RX_CAP;
+            tcp_clear_rexmit(sk);
             if (sk->listen_parent > 0 && sk->listen_parent < MAX_SOCKS) {
                 accept_enqueue(&socks[sk->listen_parent],
                                (u32)(sk - socks));
@@ -1667,6 +1681,7 @@ static void tcp_input(u32 src_ip, u32 dst_ip, const u8 *tcp, u32 len) {
     }
 
     if (flags & TCPF_RST) {
+        sk->so_error = 104; /* ECONNRESET */
         sk->tcp_state = TCPS_CLOSED;
         sk->peer_fin = 1;
         tcp_clear_rexmit(sk);
@@ -1675,12 +1690,32 @@ static void tcp_input(u32 src_ip, u32 dst_ip, const u8 *tcp, u32 len) {
     }
 
     if (flags & TCPF_ACK) {
+        u32 win = get16(tcp + 14);
+        u32 wake_tx = 0;
+        u32 cleared = 0;
+        u64 irq = cpu_irq_save();
+        spin_lock(&sk->rx_lock);
+        if (win != sk->peer_win) {
+            if (sk->peer_win == 0 && win > 0) wake_tx = 1;
+            sk->peer_win = win;
+        }
         /* Cumulative ACK: anything below ack is covered. */
         if (!tcp_before(ack, sk->snd_una) && !tcp_before(sk->snd_nxt, ack)) {
-            sk->snd_una = ack;
+            if (ack != sk->snd_una) {
+                sk->snd_una = ack;
+                wake_tx = 1;
+            }
         }
         if (sk->snd_una == sk->snd_nxt) {
+            cleared = 1;
+        }
+        spin_unlock(&sk->rx_lock);
+        cpu_irq_restore(irq);
+        if (cleared) {
             tcp_clear_rexmit(sk);
+        }
+        if (wake_tx) {
+            sock_wake(sk);
         }
     }
 
@@ -1913,21 +1948,22 @@ static u32 write_sockaddr_in(u64 uaddr, u64 ualen_ptr, u32 ip, u16 port) {
 u64 sys_socket(u64 domain, u64 type, u64 protocol) {
     u32 slot;
     u32 fd;
+    u32 nb = (type & SOCK_NONBLOCK_F) != 0 ? 1u : 0u;
+    u32 base_type = (u32)(type & ~(u64)(SOCK_NONBLOCK_F | SOCK_CLOEXEC_F));
     if (!net_up) {
         return (u64)(-1);
     }
     if (domain != AF_INET) {
         return (u64)(-1);
     }
-    if (type != SOCK_DGRAM && type != SOCK_STREAM) {
+    if (base_type != SOCK_DGRAM && base_type != SOCK_STREAM) {
         return (u64)(-1);
     }
-    if (type == SOCK_DGRAM) {
+    if (base_type == SOCK_DGRAM) {
         if (protocol != IPPROTO_IP && protocol != IPPROTO_UDP) {
             return (u64)(-1);
         }
     } else {
-        /* TCP scaffold: allow creation; data path still fails. */
         if (protocol != IPPROTO_IP && protocol != IPPROTO_TCP) {
             return (u64)(-1);
         }
@@ -1936,7 +1972,9 @@ u64 sys_socket(u64 domain, u64 type, u64 protocol) {
     if (slot == 0) {
         return (u64)(-1);
     }
-    socks[slot].type = (u32)type;
+    socks[slot].type = base_type;
+    socks[slot].nonblock = nb;
+    socks[slot].peer_win = TCP_RX_CAP;
     fd = sched_fd_alloc();
     if (fd == FD_BAD) {
         socks[slot].used = 0;
@@ -2015,13 +2053,26 @@ u64 sys_connect(u64 fd, u64 uaddr, u64 ulen) {
     sk->iss = 5000 + sk->local_port;
     sk->snd_nxt = sk->iss;
     sk->snd_una = sk->iss;
+    sk->peer_win = TCP_RX_CAP;
+    sk->so_error = 0;
     sk->tcp_state = TCPS_SYN_SENT;
     if (!tcp_tx_seg(sk->local_port, ip, port, sk->iss, 0, TCPF_SYN, 0, 0)) {
         sk->tcp_state = TCPS_CLOSED;
         return (u64)(-1);
     }
-    sk->snd_nxt = sk->iss + 1;
-    tcp_arm_rexmit(sk, sk->iss, TCPF_SYN, 0, 0);
+    /* Note: on loopback, tcp_tx_seg may already have advanced to ESTABLISHED. */
+    if (sk->tcp_state == TCPS_SYN_SENT) {
+        sk->snd_nxt = sk->iss + 1;
+        tcp_arm_rexmit(sk, sk->iss, TCPF_SYN, 0, 0);
+        if (sk->nonblock) {
+            return (u64)(-115); /* EINPROGRESS */
+        }
+    } else if (sk->tcp_state == TCPS_ESTABLISHED) {
+        sk->connected = 1;
+        return 0;
+    } else {
+        return (u64)(-1);
+    }
     {
         u64 deadline = sched_clock_ticks() + 500; /* ~5s @ 100Hz */
         kmutex_lock(&sk->lock);
@@ -2092,25 +2143,58 @@ u64 sys_sendto(u64 fd, u64 ubuf, u64 len, u64 flags, u64 uaddr, u64 ulen) {
     }
     if (sk->type == SOCK_STREAM) {
         u8 tbuf[TCP_MAX_PAYLOAD];
+        u32 nb = (sk->nonblock || (flags & MSG_DONTWAIT_F) != 0) ? 1u : 0u;
+        u32 avail = 0;
         if (sk->shut_wr) {
-            return (u64)(-1);
+            return (u64)(-32); /* EPIPE */
         }
-        if (sk->tcp_state != TCPS_ESTABLISHED && sk->tcp_state != TCPS_CLOSE_WAIT) {
-            return (u64)(-1);
+        if (len == 0) {
+            return 0;
+        }
+        kmutex_lock(&sk->lock);
+        for (;;) {
+            net_poll();
+            cpu_cli();
+            spin_lock(&sk->rx_lock);
+            if (sk->tcp_state != TCPS_ESTABLISHED && sk->tcp_state != TCPS_CLOSE_WAIT) {
+                spin_unlock(&sk->rx_lock);
+                cpu_sti();
+                kmutex_unlock(&sk->lock);
+                return (u64)(-1);
+            }
+            if (sk->snd_nxt == sk->snd_una && sk->peer_win > 0) {
+                avail = sk->peer_win;
+                spin_unlock(&sk->rx_lock);
+                cpu_sti();
+                break;
+            }
+            if (nb) {
+                spin_unlock(&sk->rx_lock);
+                cpu_sti();
+                kmutex_unlock(&sk->lock);
+                return (u64)(-11); /* EAGAIN */
+            }
+            wait_queue_sleep_unlock_spin(&sk->wait, &sk->lock, &sk->rx_lock);
+            if (sched_should_eintr()) {
+                kmutex_unlock(&sk->lock);
+                return (u64)(-4);
+            }
         }
         if (len > TCP_MAX_PAYLOAD) {
             len = TCP_MAX_PAYLOAD;
         }
+        if (len > avail) {
+            len = avail;
+        }
         plen = (u16)len;
-        if (plen > 0) {
-            if (!mem.as_user_range_ok(as, ubuf, plen)) {
-                return (u64)(-1);
-            }
-            {
-                volatile u8 *u = (volatile u8 *)ubuf;
-                for (i = 0; i < plen; i++) {
-                    tbuf[i] = u[i];
-                }
+        if (!mem.as_user_range_ok(as, ubuf, plen)) {
+            kmutex_unlock(&sk->lock);
+            return (u64)(-14);
+        }
+        {
+            volatile u8 *u = (volatile u8 *)ubuf;
+            for (i = 0; i < plen; i++) {
+                tbuf[i] = u[i];
             }
         }
         {
@@ -2123,10 +2207,12 @@ u64 sys_sendto(u64 fd, u64 ubuf, u64 len, u64 flags, u64 uaddr, u64 ulen) {
                 tcp_clear_rexmit(sk);
                 sk->tcp_state = TCPS_CLOSED;
                 sk->peer_fin = 1;
+                kmutex_unlock(&sk->lock);
                 sock_wake(sk);
                 return (u64)(-1);
             }
         }
+        kmutex_unlock(&sk->lock);
         return (u64)plen;
     }
     if (sk->type != SOCK_DGRAM) {
@@ -2209,6 +2295,11 @@ u64 sys_recvfrom(u64 fd, u64 ubuf, u64 len, u64 flags, u64 uaddr, u64 ualen) {
                 spin_unlock(&sk->rx_lock); cpu_sti();
                 kmutex_unlock(&sk->lock);
                 return sk->used ? 0 : (u64)(-1);
+            }
+            if (sk->nonblock || (flags & MSG_DONTWAIT_F) != 0) {
+                spin_unlock(&sk->rx_lock); cpu_sti();
+                kmutex_unlock(&sk->lock);
+                return (u64)(-11); /* EAGAIN */
             }
             /* Same condition lock as the IRQ producer: no SMP check-to-sleep
              * hole. The scheduler helper atomically arms wait and drops it. */
@@ -2366,6 +2457,11 @@ u64 sys_accept(u64 fd, u64 uaddr, u64 ualen) {
             kmutex_unlock(&sk->lock);
             return (u64)(-1);
         }
+        if (sk->nonblock) {
+            cpu_sti();
+            kmutex_unlock(&sk->lock);
+            return (u64)(-11); /* EAGAIN */
+        }
         wait_queue_sleep_unlock(&sk->wait, &sk->lock);
         if (sched_should_eintr()) {
             kmutex_unlock(&sk->lock);
@@ -2472,6 +2568,18 @@ enum {
     SO_SNDBUF_N    = 7
 };
 
+u32 sock_get_nonblock(u32 fh) {
+    struct sock *sk = sock_from_fh(fh);
+    return sk ? sk->nonblock : 0u;
+}
+
+u32 sock_set_nonblock(u32 fh, u32 nb) {
+    struct sock *sk = sock_from_fh(fh);
+    if (!sk) return 0u;
+    sk->nonblock = nb ? 1u : 0u;
+    return 1u;
+}
+
 u32 sock_can_read(u32 fh) {
     struct sock *sk = sock_from_fh(fh);
     if (!sk) {
@@ -2481,7 +2589,10 @@ u32 sock_can_read(u32 fh) {
         return 1; /* EOF readable */
     }
     if (sk->type == SOCK_STREAM) {
-        if (sk->s_count > 0 || sk->peer_fin) {
+        if (sk->tcp_state == TCPS_LISTEN) {
+            return sk->accept_count > 0;
+        }
+        if (sk->s_count > 0 || sk->peer_fin || sk->tcp_state == TCPS_CLOSED) {
             return 1;
         }
         return 0;
@@ -2498,11 +2609,43 @@ u32 sock_can_write(u32 fh) {
         return 0;
     }
     if (sk->type == SOCK_STREAM) {
-        return sk->tcp_state == TCPS_ESTABLISHED
-            || sk->tcp_state == TCPS_CLOSE_WAIT
-            || sk->connected;
+        if (sk->tcp_state == TCPS_SYN_SENT || sk->tcp_state == TCPS_LISTEN) {
+            return 0;
+        }
+        if (sk->tcp_state == TCPS_CLOSED) {
+            return (sk->so_error != 0 || sk->peer_fin) ? 1u : 0u;
+        }
+        if (sk->tcp_state == TCPS_ESTABLISHED || sk->tcp_state == TCPS_CLOSE_WAIT) {
+            return (sk->snd_nxt == sk->snd_una && sk->peer_win > 0) ? 1u : 0u;
+        }
+        return 0;
     }
     return sk->bound || sk->connected;
+}
+
+u32 sock_poll_events(u32 fh) {
+    struct sock *sk = sock_from_fh(fh);
+    u32 mask = 0;
+    if (!sk) {
+        return 0x0010u; /* EPOLLHUP */
+    }
+    if (sock_can_read(fh))  mask |= 0x0001u; /* EPOLLIN */
+    if (sock_can_write(fh)) mask |= 0x0004u; /* EPOLLOUT */
+    if (sk->type == SOCK_STREAM && sk->tcp_state != TCPS_LISTEN) {
+        if (sk->so_error != 0) {
+            mask |= 0x0008u; /* EPOLLERR */
+        }
+        if (sk->peer_fin || sk->tcp_state == TCPS_CLOSE_WAIT
+            || sk->tcp_state == TCPS_LAST_ACK
+            || (sk->tcp_state == TCPS_CLOSED && sk->connected)) {
+            mask |= 0x2000u; /* EPOLLRDHUP */
+        }
+        if (sk->tcp_state == TCPS_CLOSED
+            && (sk->peer_fin || sk->shut_wr || sk->so_error != 0)) {
+            mask |= 0x0010u; /* EPOLLHUP */
+        }
+    }
+    return mask;
 }
 
 /* setsockopt(2): SOL_SOCKET / SO_REUSEADDR (+ a few query-friendly no-ops). */
@@ -2562,7 +2705,8 @@ u64 sys_getsockopt(u64 fd, u64 level, u64 optname, u64 optval, u64 optlen_u) {
     } else if (optname == SO_TYPE_N) {
         val = sk->type;
     } else if (optname == SO_ERROR_N) {
-        val = 0;
+        val = sk->so_error;
+        sk->so_error = 0;
     } else if (optname == SO_RCVBUF_N) {
         val = sk->type == SOCK_STREAM ? TCP_RX_CAP : UDP_MAX_PAYLOAD;
     } else if (optname == SO_SNDBUF_N) {

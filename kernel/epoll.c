@@ -35,10 +35,10 @@ typedef types.int32_t s32;
  * ------------------------------------------------------------------------- */
 
 enum {
-    EVFD_MAX = 8,
-    EP_MAX = 8,
-    EP_ITEMS = 16,
-    EP_MAX_EVENTS = 32,
+    EVFD_MAX = 16,
+    EP_MAX = 16,
+    EP_ITEMS = 64,
+    EP_MAX_EVENTS = 64,
     FH_EVENTFD_BASE = 0x10000000u,
     FH_EPOLL_BASE = 0x08000000u,
     EVFD_COUNT_MAX = 0xFFFFFFFFFFFFFFFEULL,
@@ -47,6 +47,9 @@ enum {
     EPC_ADD = 1, EPC_MOD = 2, EPC_DEL = 3,  /* Linux EPOLL_CTL_* */
     EPIN = 0x0001,                          /* Linux EPOLLIN */
     EPOUT = 0x0004,                         /* Linux EPOLLOUT */
+    EPERR = 0x0008,                         /* Linux EPOLLERR */
+    EPHUP = 0x0010,                         /* Linux EPOLLHUP */
+    EPRDHUP = 0x2000,                       /* Linux EPOLLRDHUP */
     EV_BAD = -9,                            /* EBADF */
     EV_NOENT = -2,                          /* ENOENT */
     EV_EXIST = -17,                         /* EEXIST */
@@ -102,6 +105,7 @@ extern u32 sched_fd_alloc(void);
 extern void select_kick(void);
 extern u32 fd_ready_read(u32 fh);
 extern u32 fd_ready_write(u32 fh);
+extern u32 fd_poll_events(u32 fh);
 enum { EV_PARK_INTR = 2 };                  /* matches sched.c PARK_INTERRUPTED */
 enum { EV_FD_EMPTY = 0xFFFFFFFFu };
 
@@ -274,12 +278,10 @@ static u32 ep_scan(struct epoll_obj *ep) {
         if (!it->used) continue;
         fh = sched_fd_get(it->fd);
         if (fh == EV_FD_EMPTY || fh != it->fh) continue;
-        if ((it->events & EPIN) != 0 && fd_ready_read(fh)) {
-            ready = ready + 1;
-            continue;
-        }
-        if ((it->events & EPOUT) != 0 && fd_ready_write(fh)) {
-            ready = ready + 1;
+        {
+            u32 ev = fd_poll_events(fh);
+            u32 mask = (ev & (it->events & (EPIN | EPOUT | EPRDHUP))) | (ev & (EPERR | EPHUP));
+            if (mask != 0) ready = ready + 1;
         }
     }
     return ready;
@@ -297,8 +299,10 @@ static u32 ep_fill(struct epoll_obj *ep, u64 events_u, u32 maxev) {
         if (!it->used) continue;
         fh = sched_fd_get(it->fd);
         if (fh == EV_FD_EMPTY || fh != it->fh) continue;
-        if ((it->events & EPIN) != 0 && fd_ready_read(fh)) mask |= EPIN;
-        if ((it->events & EPOUT) != 0 && fd_ready_write(fh)) mask |= EPOUT;
+        {
+            u32 ev = fd_poll_events(fh);
+            mask = (ev & (it->events & (EPIN | EPOUT | EPRDHUP))) | (ev & (EPERR | EPHUP));
+        }
         if (mask == 0) continue;
         *(volatile u32 *)(events_u + (u64)n * EV_EVENT_SIZE) = mask;
         *(volatile u64 *)(events_u + (u64)n * EV_EVENT_SIZE + 4) = it->data;
@@ -379,7 +383,7 @@ u64 sys_epoll_ctl(u64 epfd, u64 op, u64 fd, u64 ev_u) {
         if (!mem.as_user_range_ok(as, ev_u, EV_EVENT_SIZE)) return (u64)EV_INVAL;
         events = *(volatile u32 *)ev_u;
         data = *(volatile u64 *)(ev_u + 4);
-        if ((events & ~(u32)(EPIN | EPOUT)) != 0) return (u64)EV_INVAL;
+        if ((events & ~(u32)(EPIN | EPOUT | EPERR | EPHUP | EPRDHUP)) != 0) return (u64)EV_INVAL;
         if (events == 0) return (u64)EV_INVAL;
     }
     tfh = sched_fd_get((u32)fd);

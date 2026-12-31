@@ -46,7 +46,10 @@ extern types.uint64_t (*as_shootdown_hook)(types.uint64_t handle,
                                            types.uint64_t va_start,
                                            types.uint64_t va_end);
 extern void tsc_calibrate(void);
+extern types.uint64_t tsc_hz(void);
+extern types.uint64_t tsc_ns(void);
 extern void tsc_vdso_init(void);
+extern void random_init(void);
 extern types.uint64_t tsc_vdso_phys(void);
 extern types.uint64_t (*as_vdso_phys_hook)(void);
 extern types.uint32_t (*as_oom_kill_hook)(types.uint32_t);
@@ -175,6 +178,8 @@ void kmain(types.uint64_t magic, types.uint64_t mbi_addr) {
     tsc_calibrate();
     tsc_vdso_init();
     as_vdso_phys_hook = &tsc_vdso_phys;
+    drivers.rtc_init(tsc_hz() != 0 ? tsc_ns() : (types.uint64_t)0);
+    random_init();
     shm_init();
     mem.as_shm_page_hook = &shm_vma_fault_page;
     mem.as_shm_get_hook = &shm_vma_retain;

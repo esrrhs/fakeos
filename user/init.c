@@ -19,6 +19,20 @@ extern long u_getppid(void);
 extern long u_uname(void *buf);
 extern long u_nanosleep(const void *req, void *rem);
 extern long u_clock_gettime(long clockid, void *tp);
+extern long u_gettimeofday(void *tv, void *tz);
+extern long u_getrandom(void *buf, unsigned long buflen, unsigned int flags);
+extern long u_fcntl(long fd, long cmd, long arg);
+extern long u_socket(long domain, long type, long protocol);
+extern long u_bind(long fd, const void *addr, unsigned long len);
+extern long u_listen(long fd, long backlog);
+extern long u_accept(long fd, void *addr, void *alen);
+extern long u_connect(long fd, const void *addr, unsigned long len);
+extern long u_sendto(long fd, const void *buf, unsigned long len, long flags, const void *addr, unsigned long alen);
+extern long u_recvfrom(long fd, void *buf, unsigned long len, long flags, void *addr, void *alen);
+extern long u_shutdown(long fd, long how);
+extern long u_getsockname(long fd, void *addr, void *alen);
+extern long u_setsockopt(long fd, long level, long optname, const void *optval, unsigned long optlen);
+extern long u_getsockopt(long fd, long level, long optname, void *optval, void *optlen);
 extern long u_yield(void);
 extern long u_fork(void);
 extern long u_execve(const char *path, char **argv, char **envp);
@@ -4686,6 +4700,448 @@ static int gfx_input_shm_probe(void) {
     return 0;
 }
 
+static void rr_put_ep(unsigned char *ev, unsigned int mask, unsigned long data) {
+    *(unsigned int *)(ev + 0) = mask;
+    *(unsigned long *)(ev + 4) = data;
+}
+
+static unsigned int rr_get_ep_mask(const unsigned char *ev) {
+    return *(const unsigned int *)(ev + 0);
+}
+
+static unsigned long rr_get_ep_data(const unsigned char *ev) {
+    return *(const unsigned long *)(ev + 4);
+}
+
+static unsigned char rr_pat(unsigned int cid, unsigned int off) {
+    return (unsigned char)(((off * 31u + cid * 17u + 7u) ^ (off >> 8)) & 0xFFu);
+}
+
+static void rr_make_sa(unsigned char sa[16], unsigned int port) {
+    int i;
+    for (i = 0; i < 16; i++) sa[i] = 0;
+    sa[0] = 2; sa[1] = 0;                 /* AF_INET = 2 */
+    sa[2] = (unsigned char)((port >> 8) & 0xFFu);
+    sa[3] = (unsigned char)(port & 0xFFu);
+    sa[4] = 127; sa[5] = 0; sa[6] = 0; sa[7] = 1; /* 127.0.0.1 */
+}
+
+static int rtc_rng_net_probe(void) {
+    /* ---- 1. CMOS RTC wall clock (CLOCK_REALTIME + gettimeofday) ---- */
+    {
+        unsigned long rt0[2];
+        unsigned long rt1[2];
+        unsigned long tv0[2];
+        unsigned long req[2];
+        unsigned long dt_ns;
+        long diff;
+
+        rt0[0] = 0; rt0[1] = 0;
+        tv0[0] = 0; tv0[1] = 0;
+        if (u_clock_gettime(0, rt0) != 0) { puts("[RTC] FAIL clock_gettime(REALTIME)"); return 10; }
+        if (u_gettimeofday(tv0, 0) != 0)  { puts("[RTC] FAIL gettimeofday"); return 11; }
+        /* Must be real UTC year >= 2026-01-01T00:00:00Z (1767225600) and < 2100 */
+        if (rt0[0] < 1767225600UL || rt0[0] >= 4102444800UL) {
+            printf("[RTC] FAIL implausible epoch=%u\n", (unsigned int)rt0[0]);
+            return 12;
+        }
+        if (rt0[1] >= 1000000000UL || tv0[1] >= 1000000UL) {
+            puts("[RTC] FAIL nsec/usec out of range");
+            return 13;
+        }
+        diff = (long)tv0[0] - (long)rt0[0];
+        if (diff < -2 || diff > 2) {
+            puts("[RTC] FAIL gettimeofday disagrees with CLOCK_REALTIME");
+            return 14;
+        }
+        req[0] = 0; req[1] = 120000000UL; /* 120 ms */
+        u_nanosleep(req, 0);
+        rt1[0] = 0; rt1[1] = 0;
+        if (u_clock_gettime(0, rt1) != 0) { puts("[RTC] FAIL clock_gettime after sleep"); return 15; }
+        if (rt1[0] < rt0[0] || (rt1[0] == rt0[0] && rt1[1] <= rt0[1])) {
+            puts("[RTC] FAIL CLOCK_REALTIME did not advance");
+            return 16;
+        }
+        dt_ns = (rt1[0] - rt0[0]) * 1000000000UL + rt1[1] - rt0[1];
+        if (dt_ns < 50000000UL) {
+            puts("[RTC] FAIL CLOCK_REALTIME delta too small");
+            return 17;
+        }
+        puts("[RTC] PASS CLOCK_REALTIME + gettimeofday monotonic UTC wall clock");
+    }
+
+    /* ---- 2. Kernel entropy pool (getrandom + /dev/urandom) ---- */
+    {
+        unsigned char b1[256];
+        unsigned char b2[256];
+        unsigned char seen[256];
+        int i;
+        int same = 1;
+        int nz = 0;
+        int distinct = 0;
+        long rc;
+        long ufd;
+        long epfd;
+        unsigned char st[144];
+        unsigned char ev[12];
+        unsigned char out_ev[12];
+        int pfd[2];
+        long cpid;
+
+        rc = u_getrandom(b1, 256, 0);
+        if (rc != 256) { puts("[RNG] FAIL getrandom b1"); return 20; }
+        rc = u_getrandom(b2, 256, 0);
+        if (rc != 256) { puts("[RNG] FAIL getrandom b2"); return 21; }
+        for (i = 0; i < 256; i++) seen[i] = 0;
+        for (i = 0; i < 256; i++) {
+            if (b1[i] != 0) nz = 1;
+            if (b1[i] != b2[i]) same = 0;
+            seen[b1[i]] = 1;
+        }
+        for (i = 0; i < 256; i++) if (seen[i]) distinct++;
+        if (!nz || same || distinct < 100) {
+            printf("[RNG] FAIL low entropy nz=%d same=%d distinct=%d\n", nz, same, distinct);
+            return 22;
+        }
+        if (u_getrandom((void *)0, 16, 0) != -14) { puts("[RNG] FAIL null ptr EFAULT"); return 23; }
+        if (u_getrandom(b1, 16, 0x99u) != -22)    { puts("[RNG] FAIL bad flags EINVAL"); return 24; }
+        if (u_getrandom(b1, 0, 0) != 0)           { puts("[RNG] FAIL zero len"); return 25; }
+
+        ufd = u_open("/dev/urandom", 0, 0);
+        if (ufd < 0) { puts("[RNG] FAIL open /dev/urandom"); return 26; }
+        for (i = 0; i < 144; i++) st[i] = 0;
+        if (u_fstat(ufd, st) != 0) { puts("[RNG] FAIL fstat /dev/urandom"); return 27; }
+        /* st_mode at offset 24 on Linux x86-64 stat */
+        if (((*(unsigned int *)(st + 24)) & 0xF000u) != 0x2000u) {
+            puts("[RNG] FAIL /dev/urandom not S_IFCHR");
+            return 28;
+        }
+        epfd = u_epoll_create1(0);
+        if (epfd < 0) { puts("[RNG] FAIL epoll_create1 urandom"); return 29; }
+        rr_put_ep(ev, 0x0001u, 0x1234UL);
+        if (u_epoll_ctl(epfd, 1, ufd, ev) != 0) { puts("[RNG] FAIL epoll_ctl urandom"); return 30; }
+        if (u_epoll_wait(epfd, out_ev, 1, 100) != 1 || (rr_get_ep_mask(out_ev) & 0x0001u) == 0) {
+            puts("[RNG] FAIL /dev/urandom epoll not readable");
+            return 31;
+        }
+        u_close(epfd);
+
+        if (u_read(ufd, b1, 256) != 256 || u_read(ufd, b2, 256) != 256) {
+            puts("[RNG] FAIL read /dev/urandom");
+            return 32;
+        }
+        same = 1; distinct = 0;
+        for (i = 0; i < 256; i++) seen[i] = 0;
+        for (i = 0; i < 256; i++) {
+            if (b1[i] != b2[i]) same = 0;
+            seen[b1[i]] = 1;
+            seen[b2[i]] = 1;
+        }
+        for (i = 0; i < 256; i++) if (seen[i]) distinct++;
+        if (same || distinct < 140) { puts("[RNG] FAIL /dev/urandom entropy"); return 33; }
+        u_close(ufd);
+
+        /* Cross-process fork uniqueness check */
+        if (u_pipe(pfd) != 0) { puts("[RNG] FAIL pipe"); return 34; }
+        cpid = u_fork();
+        if (cpid < 0) { puts("[RNG] FAIL fork"); return 35; }
+        if (cpid == 0) {
+            unsigned char cb[32];
+            u_close(pfd[0]);
+            if (u_getrandom(cb, 32, 0) != 32) u_exit(1);
+            if (u_write(pfd[1], cb, 32) != 32) u_exit(2);
+            u_close(pfd[1]);
+            u_exit(0);
+        }
+        u_close(pfd[1]);
+        if (u_getrandom(b1, 32, 0) != 32) { puts("[RNG] FAIL parent getrandom"); return 36; }
+        if (u_read(pfd[0], b2, 32) != 32) { puts("[RNG] FAIL read child rng"); return 37; }
+        u_close(pfd[0]);
+        {
+            long stw = 0;
+            u_wait4(cpid, &stw, 0, 0);
+            if (stw != 0) { puts("[RNG] FAIL child exit"); return 38; }
+        }
+        same = 1;
+        for (i = 0; i < 32; i++) if (b1[i] != b2[i]) same = 0;
+        if (same) { puts("[RNG] FAIL parent == child rng"); return 39; }
+        puts("[RNG] PASS getrandom + /dev/urandom entropy + epoll + fork + fault checks");
+    }
+
+    /* ---- 3. TCP multi-conn (8 concurrent) + 144KiB large stream + epoll ---- */
+    {
+        enum {
+            NCONN = 8,
+            PER_CONN_BYTES = 20480,    /* 20 KiB * 8 = 160 KiB concurrent */
+            LARGE_BYTES = 147456,      /* 144 KiB single-stream (>9x 16KiB RX buf) */
+            SOCK_NB = 0x800,
+            EP_IN = 0x0001,
+            EP_OUT = 0x0004,
+            EP_HUP = 0x0010,
+            EP_RDHUP = 0x2000
+        };
+        long lfd;
+        long epfd;
+        unsigned char sa[16];
+        unsigned int salen = 16;
+        unsigned int lport;
+        unsigned int one = 1;
+        long cfd[NCONN];
+        long sfd[NCONN];
+        unsigned int c_sent[NCONN];
+        unsigned int c_shut[NCONN];
+        unsigned int c_done[NCONN];
+        unsigned int s_got[NCONN];
+        unsigned int s_done[NCONN];
+        unsigned int s_rdhup[NCONN];
+        int n_acc = 0;
+        int i;
+        int iters;
+        unsigned char ev[12];
+        unsigned char evs[32 * 12];
+        unsigned char buf[1360];
+
+        lfd = u_socket(2, 1 | SOCK_NB, 0); /* AF_INET, SOCK_STREAM|SOCK_NONBLOCK */
+        if (lfd < 0) { puts("[NET] FAIL socket listen"); return 40; }
+        u_setsockopt(lfd, 1, 2, &one, 4);
+        rr_make_sa(sa, 0);
+        if (u_bind(lfd, sa, 16) != 0) { puts("[NET] FAIL bind"); return 41; }
+        if (u_getsockname(lfd, sa, &salen) != 0) { puts("[NET] FAIL getsockname"); return 42; }
+        lport = ((unsigned int)sa[2] << 8) | (unsigned int)sa[3];
+        if (u_listen(lfd, 16) != 0) { puts("[NET] FAIL listen"); return 43; }
+
+        /* Empty non-blocking accept must return -EAGAIN (-11). */
+        if (u_accept(lfd, 0, 0) != -11) { puts("[NET] FAIL nonblock accept EAGAIN"); return 44; }
+
+        epfd = u_epoll_create1(0);
+        if (epfd < 0) { puts("[NET] FAIL epoll_create1"); return 45; }
+        rr_put_ep(ev, EP_IN, 0xFFFFUL);
+        if (u_epoll_ctl(epfd, 1, lfd, ev) != 0) { puts("[NET] FAIL epoll_ctl listen"); return 46; }
+
+        rr_make_sa(sa, lport);
+        for (i = 0; i < NCONN; i++) {
+            long rc;
+            cfd[i] = u_socket(2, 1 | SOCK_NB, 0);
+            if (cfd[i] < 0) { puts("[NET] FAIL client socket"); return 47; }
+            sfd[i] = -1;
+            c_sent[i] = 0; c_shut[i] = 0; c_done[i] = 0;
+            s_got[i] = 0;  s_done[i] = 0; s_rdhup[i] = 0;
+            rc = u_connect(cfd[i], sa, 16);
+            if (rc != 0 && rc != -115) {
+                printf("[NET] FAIL connect i=%d rc=%d\n", i, (int)rc);
+                return 48;
+            }
+            rr_put_ep(ev, EP_OUT | EP_IN | EP_RDHUP, (unsigned long)(0x1000u + (unsigned int)i));
+            if (u_epoll_ctl(epfd, 1, cfd[i], ev) != 0) { puts("[NET] FAIL epoll_ctl client"); return 49; }
+        }
+
+        for (iters = 0; iters < 20000; iters++) {
+            int all_done = 1;
+            long nev;
+            long e;
+            for (i = 0; i < NCONN; i++) {
+                if (!c_done[i] || !s_done[i]) { all_done = 0; break; }
+            }
+            if (all_done) break;
+            nev = u_epoll_wait(epfd, evs, 32, 50);
+            if (nev < 0) { puts("[NET] FAIL epoll_wait"); return 50; }
+            for (e = 0; e < nev; e++) {
+                unsigned int mask = rr_get_ep_mask(evs + e * 12);
+                unsigned long tag = rr_get_ep_data(evs + e * 12);
+                if (tag == 0xFFFFUL) {
+                    while (n_acc < NCONN) {
+                        long afd = u_accept(lfd, 0, 0);
+                        if (afd == -11) break;
+                        if (afd < 0) { puts("[NET] FAIL accept"); return 51; }
+                        if (u_fcntl(afd, 4, SOCK_NB) != 0) { puts("[NET] FAIL fcntl O_NONBLOCK"); return 52; }
+                        sfd[n_acc] = afd;
+                        rr_put_ep(ev, EP_IN | EP_RDHUP, (unsigned long)(0x2000u + (unsigned int)n_acc));
+                        if (u_epoll_ctl(epfd, 1, afd, ev) != 0) { puts("[NET] FAIL epoll_ctl server"); return 53; }
+                        n_acc++;
+                    }
+                } else if (tag >= 0x1000UL && tag < 0x1000UL + NCONN) {
+                    int idx = (int)(tag - 0x1000UL);
+                    if ((mask & EP_OUT) != 0 && !c_shut[idx]) {
+                        unsigned int rem = PER_CONN_BYTES - c_sent[idx];
+                        unsigned int chunk = rem > 1360u ? 1360u : rem;
+                        unsigned int k;
+                        long n;
+                        /* Encode idx in first byte of each conn's stream via rr_pat(idx, off) */
+                        for (k = 0; k < chunk; k++) {
+                            buf[k] = rr_pat((unsigned int)idx, c_sent[idx] + k);
+                        }
+                        n = u_sendto(cfd[idx], buf, chunk, 0, 0, 0);
+                        if (n > 0) {
+                            c_sent[idx] += (unsigned int)n;
+                            if (c_sent[idx] == PER_CONN_BYTES) {
+                                c_shut[idx] = 1;
+                                if (u_shutdown(cfd[idx], 1) != 0) { puts("[NET] FAIL shutdown SHUT_WR"); return 54; }
+                                rr_put_ep(ev, EP_IN | EP_RDHUP, tag);
+                                u_epoll_ctl(epfd, 2, cfd[idx], ev);
+                            }
+                        } else if (n != -11) {
+                            printf("[NET] FAIL client send idx=%d rc=%d\n", idx, (int)n);
+                            return 55;
+                        }
+                    }
+                    if ((mask & (EP_IN | EP_RDHUP | EP_HUP)) != 0 && c_shut[idx] && !c_done[idx]) {
+                        long n = u_recvfrom(cfd[idx], buf, 64, 0, 0, 0);
+                        if (n == 0) {
+                            c_done[idx] = 1;
+                            u_epoll_ctl(epfd, 3, cfd[idx], 0);
+                            u_close(cfd[idx]);
+                            cfd[idx] = -1;
+                        }
+                    }
+                } else if (tag >= 0x2000UL && tag < 0x2000UL + NCONN) {
+                    int idx = (int)(tag - 0x2000UL);
+                    if ((mask & EP_RDHUP) != 0) s_rdhup[idx] = 1;
+                    if ((mask & (EP_IN | EP_RDHUP | EP_HUP)) != 0 && !s_done[idx]) {
+                        for (;;) {
+                            long n = u_recvfrom(sfd[idx], buf, 1360, 0, 0, 0);
+                            if (n == -11) break;
+                            if (n < 0) { puts("[NET] FAIL server recv"); return 56; }
+                            if (n == 0) {
+                                s_done[idx] = 1;
+                                u_epoll_ctl(epfd, 3, sfd[idx], 0);
+                                u_close(sfd[idx]);
+                                sfd[idx] = -1;
+                                break;
+                            }
+                            /* Note: accept order matches connect order on loopback (idx). */
+                            {
+                                long k;
+                                for (k = 0; k < n; k++) {
+                                    unsigned char exp = rr_pat((unsigned int)idx, s_got[idx] + (unsigned int)k);
+                                    if (buf[k] != exp) {
+                                        printf("[NET] FAIL data mismatch conn=%d off=%u\n",
+                                               idx, s_got[idx] + (unsigned int)k);
+                                        return 57;
+                                    }
+                                }
+                                s_got[idx] += (unsigned int)n;
+                                if (s_got[idx] == PER_CONN_BYTES && !s_rdhup[idx]) break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (i = 0; i < NCONN; i++) {
+            if (!c_done[i] || !s_done[i] || s_got[i] != PER_CONN_BYTES || !s_rdhup[i]) {
+                printf("[NET] FAIL 8-conn incomplete i=%d c_done=%u s_done=%u got=%u rdhup=%u\n",
+                       i, c_done[i], s_done[i], s_got[i], s_rdhup[i]);
+                return 58;
+            }
+        }
+
+        /* Single-connection 144 KiB large stream with epoll flow control */
+        {
+            long lc = u_socket(2, 1 | SOCK_NB, 0);
+            long ls = -1;
+            unsigned int sent = 0;
+            unsigned int got = 0;
+            unsigned int shut = 0;
+            unsigned int done = 0;
+            unsigned int saw_rdhup = 0;
+            long rc;
+            if (lc < 0) { puts("[NET] FAIL large socket"); return 60; }
+            rc = u_connect(lc, sa, 16);
+            if (rc != 0 && rc != -115) { puts("[NET] FAIL large connect"); return 61; }
+            rr_put_ep(ev, EP_OUT | EP_IN | EP_RDHUP, 0x3001UL);
+            if (u_epoll_ctl(epfd, 1, lc, ev) != 0) { puts("[NET] FAIL epoll_ctl lc"); return 62; }
+
+            for (iters = 0; iters < 20000 && !done; iters++) {
+                long nev = u_epoll_wait(epfd, evs, 16, 50);
+                long e;
+                if (nev < 0) { puts("[NET] FAIL large epoll_wait"); return 63; }
+                for (e = 0; e < nev; e++) {
+                    unsigned int mask = rr_get_ep_mask(evs + e * 12);
+                    unsigned long tag = rr_get_ep_data(evs + e * 12);
+                    if (tag == 0xFFFFUL && ls < 0) {
+                        ls = u_accept(lfd, 0, 0);
+                        if (ls < 0) { puts("[NET] FAIL large accept"); return 64; }
+                        u_fcntl(ls, 4, SOCK_NB);
+                        rr_put_ep(ev, EP_IN | EP_RDHUP, 0x3002UL);
+                        u_epoll_ctl(epfd, 1, ls, ev);
+                    } else if (tag == 0x3001UL && (mask & EP_OUT) != 0 && !shut) {
+                        unsigned int rem = LARGE_BYTES - sent;
+                        unsigned int chunk = rem > 1360u ? 1360u : rem;
+                        unsigned int k;
+                        long n;
+                        for (k = 0; k < chunk; k++) buf[k] = rr_pat(99u, sent + k);
+                        n = u_sendto(lc, buf, chunk, 0, 0, 0);
+                        if (n > 0) {
+                            sent += (unsigned int)n;
+                            if (sent == LARGE_BYTES) {
+                                shut = 1;
+                                u_shutdown(lc, 1);
+                                u_epoll_ctl(epfd, 3, lc, 0);
+                            }
+                        } else if (n != -11) {
+                            puts("[NET] FAIL large send");
+                            return 65;
+                        }
+                    } else if (tag == 0x3002UL) {
+                        if ((mask & EP_RDHUP) != 0) saw_rdhup = 1;
+                        for (;;) {
+                            long n = u_recvfrom(ls, buf, 1360, 0, 0, 0);
+                            if (n == -11) break;
+                            if (n < 0) { puts("[NET] FAIL large recv"); return 66; }
+                            if (n == 0) { done = 1; break; }
+                            {
+                                long k;
+                                for (k = 0; k < n; k++) {
+                                    if (buf[k] != rr_pat(99u, got + (unsigned int)k)) {
+                                        printf("[NET] FAIL large mismatch off=%u\n", got + (unsigned int)k);
+                                        return 67;
+                                    }
+                                }
+                                got += (unsigned int)n;
+                                if (got == LARGE_BYTES && !saw_rdhup) break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!done || got != LARGE_BYTES || !saw_rdhup) {
+                printf("[NET] FAIL large stream done=%u got=%u rdhup=%u\n", done, got, saw_rdhup);
+                return 68;
+            }
+            u_epoll_ctl(epfd, 3, ls, 0);
+            u_close(ls);
+            u_close(lc);
+        }
+
+        /* 20-cycle connect/accept/send/recv/close reclaim loop */
+        for (i = 0; i < 20; i++) {
+            long c = u_socket(2, 1 | SOCK_NB, 0);
+            long s;
+            unsigned char msg[4];
+            unsigned char rmsg[4];
+            if (c < 0) { puts("[NET] FAIL reclaim socket"); return 70; }
+            if (u_connect(c, sa, 16) != 0) { puts("[NET] FAIL reclaim connect"); return 71; }
+            s = u_accept(lfd, 0, 0);
+            if (s < 0) { puts("[NET] FAIL reclaim accept"); return 72; }
+            msg[0] = (unsigned char)i; msg[1] = 0x5A; msg[2] = 0xA5; msg[3] = 0xFF;
+            if (u_sendto(c, msg, 4, 0, 0, 0) != 4) { puts("[NET] FAIL reclaim send"); return 73; }
+            if (u_recvfrom(s, rmsg, 4, 0, 0, 0) != 4 || rmsg[0] != (unsigned char)i || rmsg[1] != 0x5A) {
+                puts("[NET] FAIL reclaim recv");
+                return 74;
+            }
+            u_close(c);
+            u_close(s);
+        }
+
+        u_close(epfd);
+        u_close(lfd);
+        puts("[NET] PASS 8-conn concurrent + 144KiB large-stream + nonblock epoll EPOLLIN/OUT/RDHUP + 20-cycle reclaim");
+    }
+
+    puts("[RTC-RNG-NET] PASS all Block 2 foundation checks");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if(argc==3 && strcmp(argv[1],"--park-probe")==0)return park_probe(argv[2][0]-'0');
     if(argc==2 && strcmp(argv[1],"--native-child")==0)return native_child_entry();
@@ -4695,6 +5151,7 @@ int main(int argc, char **argv) {
     if(argc==2 && strcmp(argv[1],"--net-raw")==0)return net_raw_probe();
     if(argc==2 && strcmp(argv[1],"--vdso")==0)return vdso_probe();
     if(argc==2 && strcmp(argv[1],"--gfx-input-shm")==0)return gfx_input_shm_probe();
+    if(argc==2 && strcmp(argv[1],"--rtc-rng-net")==0)return rtc_rng_net_probe();
     if(argc==2 && strcmp(argv[1],"--rlimit")==0)return rlimit_probe();
     if(argc==2 && strcmp(argv[1],"--net-raw")==0)return net_raw_probe();
     char *sh_argv[2];

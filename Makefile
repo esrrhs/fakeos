@@ -137,6 +137,7 @@ OBJS := \
 	$(BUILD_DIR)/vga.o \
 	$(BUILD_DIR)/pci.o \
 	$(BUILD_DIR)/fb.o \
+	$(BUILD_DIR)/rtc.o \
 	$(BUILD_DIR)/virtio_blk.o \
 	$(BUILD_DIR)/virtio_net.o \
 	$(BUILD_DIR)/ata.o \
@@ -165,6 +166,7 @@ OBJS := \
 	$(BUILD_DIR)/epoll.o \
 	$(BUILD_DIR)/input.o \
 	$(BUILD_DIR)/shm.o \
+	$(BUILD_DIR)/random.o \
 	$(BUILD_DIR)/net.o \
 	$(BUILD_DIR)/tty.o \
 	$(BUILD_DIR)/uproc.o \
@@ -615,6 +617,11 @@ $(BUILD_DIR)/fb.o: drivers/fb.c $(PKG_STAMP)
 	@echo "  [FAKECC]  $<"
 	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/rtc.o: drivers/rtc.c $(PKG_STAMP)
+	@mkdir -p $(BUILD_DIR)
+	@echo "  [FAKECC]  $<"
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/epoll.o: kernel/epoll.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
@@ -626,6 +633,11 @@ $(BUILD_DIR)/input.o: kernel/input.c $(PKG_STAMP)
 	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/shm.o: kernel/shm.c $(PKG_STAMP)
+	@mkdir -p $(BUILD_DIR)
+	@echo "  [FAKECC]  $<"
+	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/random.o: kernel/random.c $(PKG_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [FAKECC]  $<"
 	@FAKECC_PKG='$(ROOT_DIR)/$(PKG_ROOT)' '$(FCC)' $(FCCFLAGS) -c $< -o $@
@@ -671,6 +683,7 @@ test: build
 	@PYTHONUNBUFFERED=1 python3 scripts/test_net_raw.py
 	@PYTHONUNBUFFERED=1 python3 scripts/test_vdso.py
 	@PYTHONUNBUFFERED=1 python3 scripts/test_gfx_input_shm.py
+	@PYTHONUNBUFFERED=1 python3 scripts/test_rtc_rng_net.py
 	@PYTHONUNBUFFERED=1 python3 scripts/test_rlimit.py
 	@PYTHONUNBUFFERED=1 python3 scripts/test_process_lifetime.py
 	@PYTHONUNBUFFERED=1 python3 scripts/test_wait_cancel.py

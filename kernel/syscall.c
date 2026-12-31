@@ -137,7 +137,10 @@ extern u64 sys_set_tid_address(u64 tidptr);
 extern u64 sys_getppid(void);
 extern u64 sys_uname(u64 ubuf);
 extern u64 sys_nanosleep(u64 ureq, u64 urem);
-extern u64 sys_clock_gettime(u64 clockid, u64 utp);
+extern u64 sys_clock_gettime_rtc(u64 clockid, u64 utp);
+extern u64 sys_gettimeofday(u64 utv, u64 utz);
+extern u64 sys_getrandom(u64 ubuf, u64 buflen, u64 flags);
+extern u64 sys_fcntl(u64 fd, u64 cmd, u64 arg);
 extern u64 sys_alarm(u64 seconds);
 extern u64 sys_getitimer(u64 which, u64 ucurr);
 extern u64 sys_setitimer(u64 which, u64 unew, u64 uold);
@@ -317,6 +320,9 @@ enum {
     SC_ALARM = 37,
     SC_SETITIMER = 38,
     SC_CLOCK_GETTIME = 228,
+    SC_GETTIMEOFDAY = 96,
+    SC_FCNTL = 72,
+    SC_GETRANDOM = 318,
     SC_STATFS = 137,
     SC_UTIMENSAT = 280
 };
@@ -759,7 +765,16 @@ static u64 syscall_dispatch_inner(struct syscall_frame *f) {
         return sys_nanosleep(f->rdi, f->rsi);
     }
     if (f->rax == SC_CLOCK_GETTIME) {
-        return sys_clock_gettime(f->rdi, f->rsi);
+        return sys_clock_gettime_rtc(f->rdi, f->rsi);
+    }
+    if (f->rax == SC_GETTIMEOFDAY) {
+        return sys_gettimeofday(f->rdi, f->rsi);
+    }
+    if (f->rax == SC_FCNTL) {
+        return sys_fcntl(f->rdi, f->rsi, f->rdx);
+    }
+    if (f->rax == SC_GETRANDOM) {
+        return sys_getrandom(f->rdi, f->rsi, f->rdx);
     }
     if (f->rax == SC_ALARM) {
         return sys_alarm(f->rdi);

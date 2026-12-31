@@ -30,6 +30,9 @@ extern u32 input_close(u32 fh);
 extern u32 shm_fh_is(u32 fh);
 extern u32 shm_retain(u32 fh);
 extern u32 shm_close(u32 fh);
+extern u32 urandom_fh_is(u32 fh);
+extern void urandom_retain(u32 fh);
+extern u32 urandom_close(u32 fh);
 
 /* fs / Ext2 (externs avoid import fs re-parsing large Ext2 into sched). */
 extern u32 fs_console_fh(void);
@@ -91,7 +94,7 @@ enum {
     PARK_INTERRUPTED = 2, /* commit: refused, pending cancellation           */
     PARK_TIMED_OUT   = 3, /* commit: deadline expired before wakeup          */
 
-    FD_MAX       = 16,
+    FD_MAX       = 64,
     FD_RESERVED  = 0xFFFFFFFEu,
     FD_EMPTY     = 0xFFFFFFFFu,
     CWD_LEN      = 512
@@ -2633,6 +2636,8 @@ static void fh_retain_backend(u32 fh) {
         input_retain(fh);
     } else if (shm_fh_is(fh)) {
         shm_retain(fh);
+    } else if (urandom_fh_is(fh)) {
+        urandom_retain(fh);
     } else {
         fs_file_retain(fh);
     }
@@ -2656,6 +2661,8 @@ void sched_fh_close_backend(u32 fh) {
         input_close(fh);
     } else if (shm_fh_is(fh)) {
         shm_close(fh);
+    } else if (urandom_fh_is(fh)) {
+        urandom_close(fh);
     } else {
         fs_close(fh);
     }

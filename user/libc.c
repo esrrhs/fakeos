@@ -11,6 +11,8 @@ typedef long long i64;
 
 extern long u_write(long fd, const void *buf, unsigned long len);
 extern unsigned long u_brk(unsigned long addr);
+extern long u_getrandom(void *buf, unsigned long buflen, unsigned int flags);
+extern long u_gettimeofday(void *tv, void *tz);
 
 /* ---------------------------------------------------------------------------
  * Memory / string routines
@@ -1386,6 +1388,14 @@ int pthread_detach(pthread_t thread) {
     }
     /* Live or already DEAD: join disabled; create reclaims DEAD stacks. */
     return 0;
+}
+
+long getrandom(void *buf, unsigned long buflen, unsigned int flags) {
+    return u_getrandom(buf, buflen, flags);
+}
+
+long gettimeofday(void *tv, void *tz) {
+    return u_gettimeofday(tv, tz);
 }
 
 /* Validated getdents64 decoder: record length or -1, never a truncated name. */

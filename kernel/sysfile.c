@@ -109,6 +109,16 @@ extern u64 shm_lseek(u32 fh, u64 off, u32 whence);
 extern u64 shm_read(u32 fh, char *kbuf, u64 len);
 extern u64 shm_write(u32 fh, const char *kbuf, u64 len);
 
+extern u32 urandom_fh_is(u32 fh);
+extern u32 urandom_open(void);
+extern void urandom_retain(u32 fh);
+extern u32 urandom_close(u32 fh);
+extern u64 urandom_read(u32 fh, char *kbuf, u64 len);
+extern u64 urandom_write(u32 fh, const char *kbuf, u64 len);
+extern u32 sock_poll_events(u32 fh);
+extern u32 sock_get_nonblock(u32 fh);
+extern u32 sock_set_nonblock(u32 fh, u32 nb);
+
 static u32 kstr_eq(const char *a, const char *b) {
     u32 i = 0;
     while (a[i] != 0 && b[i] != 0) {
@@ -379,6 +389,8 @@ u64 sys_open(u64 upath, u64 flags, u64 mode) {
         fh = drivers.fb_open();
     } else if (kstr_eq(path, "/dev/input")) {
         fh = input_open((u32)flags);
+    } else if (kstr_eq(path, "/dev/urandom") || kstr_eq(path, "/dev/random")) {
+        fh = urandom_open();
     } else if (shm_is_path(path)) {
         fh = shm_open(path, (u32)flags);
     } else if (fs.ext2_is_mnt_path(path)) {
@@ -400,6 +412,8 @@ u64 sys_open(u64 upath, u64 flags, u64 mode) {
             input_close(fh);
         } else if (shm_fh_is(fh)) {
             shm_close(fh);
+        } else if (urandom_fh_is(fh)) {
+            urandom_close(fh);
         } else if (fs.ext2_fh_is(fh)) {
             fs.ext2_close(fh);
         } else {
@@ -418,7 +432,7 @@ u64 sys_close(u64 fd) {
 /* dup2(oldfd, newfd): make newfd refer to the same open-file as oldfd. */
 u64 sys_dup2(u64 oldfd, u64 newfd) {
     u32 ofh;
-    if (oldfd >= 16 || newfd >= 16) {
+    if (oldfd >= 64 || newfd >= 64) {
         return (u64)(-1);
     }
     ofh = sched_fd_get((u32)oldfd);
@@ -444,6 +458,8 @@ u64 sys_dup2(u64 oldfd, u64 newfd) {
         input_retain(ofh);
     } else if (shm_fh_is(ofh)) {
         shm_retain(ofh);
+    } else if (urandom_fh_is(ofh)) {
+        urandom_retain(ofh);
     } else {
         fs.fs_file_retain(ofh);
     }
@@ -458,6 +474,9 @@ u64 sys_lseek(u64 fd, u64 off, u64 whence) {
     }
     if (pipe_fh_is(fh) || sock_fh_is(fh) || input_fh_is(fh)) {
         return (u64)(-1);
+    }
+    if (urandom_fh_is(fh)) {
+        return 0;
     }
     if (drivers.fb_fh_is(fh)) {
         return drivers.fb_lseek(fh, off, (u32)whence);
@@ -514,6 +533,27 @@ u64 sys_read_fd(u64 fd, u64 buf, u64 len) {
             }
         }
         return n;
+    }
+
+    if (urandom_fh_is(fh)) {
+        while (done < len) {
+            u64 want = len - done;
+            u64 n;
+            u64 i;
+            if (want > IO_CHUNK) want = IO_CHUNK;
+            if (!mem.as_user_range_ok(as, buf + done, want)) {
+                return done != 0 ? done : (u64)(-14);
+            }
+            n = urandom_read(fh, kbuf, want);
+            if (n == (u64)(-1)) return done != 0 ? done : (u64)(-1);
+            if (n == 0) break;
+            {
+                volatile char *u = (volatile char *)(buf + done);
+                for (i = 0; i < n; i++) u[i] = kbuf[i];
+            }
+            done += n;
+        }
+        return done;
     }
 
     if (drivers.fb_fh_is(fh) || shm_fh_is(fh)) {
@@ -652,6 +692,24 @@ u64 sys_write_fd(u64 fd, u64 buf, u64 len) {
             for (i = 0; i < want; i++) kbuf[i] = u[i];
         }
         return input_write(fh, kbuf, want);
+    }
+
+    if (urandom_fh_is(fh)) {
+        while (done < len) {
+            u64 want = len - done;
+            u64 i;
+            if (want > IO_CHUNK) want = IO_CHUNK;
+            if (!mem.as_user_range_ok(as, buf + done, want)) {
+                return done != 0 ? done : (u64)(-14);
+            }
+            {
+                volatile char *u = (volatile char *)(buf + done);
+                for (i = 0; i < want; i++) kbuf[i] = u[i];
+            }
+            urandom_write(fh, kbuf, want);
+            done += want;
+        }
+        return done;
     }
 
     if (drivers.fb_fh_is(fh) || shm_fh_is(fh)) {
@@ -813,7 +871,7 @@ u64 sys_ftruncate(u64 fd, u64 length) {
     if (shm_fh_is(fh)) {
         return shm_ftruncate(fh, length) ? 0 : (u64)(-1);
     }
-    if (pipe_fh_is(fh) || sock_fh_is(fh) || drivers.fb_fh_is(fh) || input_fh_is(fh)) {
+    if (pipe_fh_is(fh) || sock_fh_is(fh) || drivers.fb_fh_is(fh) || input_fh_is(fh) || urandom_fh_is(fh)) {
         return (u64)(-1);
     }
     if (fs.ext2_fh_is(fh)) {
@@ -1083,6 +1141,10 @@ static u32 kstat_from_fh(u32 fh, char *k) {
     }
     if (shm_fh_is(fh)) {
         kstat_fill(k, (u64)fh, 0x8000u | 0x1B6u, shm_size(fh), 0, 1, 0, 0, 0);
+        return 1;
+    }
+    if (urandom_fh_is(fh)) {
+        kstat_fill(k, (u64)fh, 0x2000u | 0x1B6u, 0, (1u << 8) | 9u, 1, 0, 0, 0);
         return 1;
     }
     if (fs.ext2_fh_is(fh)) {
@@ -1365,7 +1427,7 @@ u32 fd_ready_read(u32 fh) {
     if (input_fh_is(fh)) {
         return input_can_read(fh);
     }
-    if (drivers.fb_fh_is(fh) || shm_fh_is(fh)) {
+    if (drivers.fb_fh_is(fh) || shm_fh_is(fh) || urandom_fh_is(fh)) {
         return 1;
     }
     if (eventfd_fh_is(fh)) {
@@ -1384,7 +1446,7 @@ u32 fd_ready_read(u32 fh) {
 }
 
 u32 fd_ready_write(u32 fh) {
-    if (input_fh_is(fh) || drivers.fb_fh_is(fh) || shm_fh_is(fh)) {
+    if (input_fh_is(fh) || drivers.fb_fh_is(fh) || shm_fh_is(fh) || urandom_fh_is(fh)) {
         return 1;
     }
     if (eventfd_fh_is(fh)) {
@@ -1400,6 +1462,44 @@ u32 fd_ready_write(u32 fh) {
         return 1;
     }
     return 1; /* regular files */
+}
+
+/* Rich poll/epoll event bitmask: EPOLLIN|EPOLLOUT|EPOLLERR|EPOLLHUP|EPOLLRDHUP. */
+u32 fd_poll_events(u32 fh) {
+    u32 mask = 0;
+    if (sock_fh_is(fh)) {
+        return sock_poll_events(fh);
+    }
+    if (fd_ready_read(fh))  mask |= 0x0001u;
+    if (fd_ready_write(fh)) mask |= 0x0004u;
+    return mask;
+}
+
+/* fcntl(2): F_GETFL (3) / F_SETFL (4) for O_NONBLOCK (0x800), plus F_GETFD/F_SETFD. */
+u64 sys_fcntl(u64 fd, u64 cmd, u64 arg) {
+    u32 fh = sched_fd_get((u32)fd);
+    if (fh == FD_BAD) {
+        return (u64)(-9); /* EBADF */
+    }
+    if (cmd == 1u) { /* F_GETFD */
+        return 0;
+    }
+    if (cmd == 2u) { /* F_SETFD */
+        return 0;
+    }
+    if (cmd == 3u) { /* F_GETFL */
+        if (sock_fh_is(fh)) {
+            return sock_get_nonblock(fh) ? 0x800ULL : 0ULL;
+        }
+        return 0;
+    }
+    if (cmd == 4u) { /* F_SETFL */
+        if (sock_fh_is(fh)) {
+            return sock_set_nonblock(fh, (arg & 0x800ULL) != 0 ? 1u : 0u) ? 0ULL : (u64)(-9);
+        }
+        return 0;
+    }
+    return (u64)(-22); /* EINVAL */
 }
 
 enum {

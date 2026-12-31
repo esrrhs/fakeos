@@ -1,4 +1,5 @@
 package kernel;
+import drivers;
 import fs;
 import mem;
 import types;
@@ -689,10 +690,28 @@ static void ns_to_timespec(u64 ns, volatile u64 *sec_p, volatile u64 *nsec_p) {
 extern u64 tsc_hz(void);
 extern u64 tsc_ns(void);
 
-/* clock_gettime(2): REALTIME/MONOTONIC/BOOTTIME. With a calibrated TSC the
- * resolution is nanoseconds (see kernel/tsc.c); without one the 100 Hz
- * elapsed-tick clock remains. No RTC yet — REALTIME tracks boot-relative
- * time like MONOTONIC. */
+/* Monotonic nanoseconds since boot (TSC when calibrated, else 100 Hz tick). */
+static u64 mono_now_ns(void) {
+    if (tsc_hz() != 0) {
+        return tsc_ns();
+    }
+    return sched_clock_ticks() * (u64)NS_PER_TICK;
+}
+
+/* Wall-clock UTC timespec from CMOS RTC boot epoch + monotonic delta. */
+static void realtime_now_timespec(volatile u64 *sec_p, volatile u64 *nsec_p) {
+    u64 mono = mono_now_ns();
+    if (drivers.rtc_present()) {
+        u64 base_mono = drivers.rtc_boot_mono_ns();
+        u64 elapsed = mono >= base_mono ? (mono - base_mono) : 0;
+        *sec_p = drivers.rtc_boot_epoch() + elapsed / (u64)NS_PER_SEC;
+        *nsec_p = elapsed % (u64)NS_PER_SEC;
+    } else {
+        ns_to_timespec(mono, sec_p, nsec_p);
+    }
+}
+
+/* clock_gettime(2) monotonic core (also exercised directly by host unit tests). */
 u64 sys_clock_gettime(u64 clockid, u64 utp) {
     u64 as = sched_current_as_h();
     u64 ticks;
@@ -709,6 +728,46 @@ u64 sys_clock_gettime(u64 clockid, u64 utp) {
     }
     ticks = sched_clock_ticks();
     ticks_to_timespec(ticks, (volatile u64 *)utp, (volatile u64 *)(utp + 8));
+    return 0;
+}
+
+/* clock_gettime(2) syscall entry: CMOS RTC UTC wall clock for CLOCK_REALTIME,
+ * monotonic TSC/LAPIC clock for CLOCK_MONOTONIC and CLOCK_BOOTTIME. */
+u64 sys_clock_gettime_rtc(u64 clockid, u64 utp) {
+    u64 as = sched_current_as_h();
+    if (as == 0 || utp == 0 || !mem.as_user_range_ok(as, utp, 16)) {
+        return (u64)(-1);
+    }
+    if (clockid == CLOCK_REALTIME_ID) {
+        realtime_now_timespec((volatile u64 *)utp, (volatile u64 *)(utp + 8));
+        return 0;
+    }
+    return sys_clock_gettime(clockid, utp);
+}
+
+/* gettimeofday(2): UTC wall-clock {tv_sec, tv_usec}; tz is zeroed if given. */
+u64 sys_gettimeofday(u64 utv, u64 utz) {
+    u64 as = sched_current_as_h();
+    u64 sec = 0;
+    u64 nsec = 0;
+    if (as == 0) {
+        return (u64)(-1);
+    }
+    if (utv != 0) {
+        if (!mem.as_user_range_ok(as, utv, 16)) {
+            return (u64)(-14);
+        }
+        realtime_now_timespec(&sec, &nsec);
+        *(volatile u64 *)utv = sec;
+        *(volatile u64 *)(utv + 8) = nsec / 1000ULL;
+    }
+    if (utz != 0) {
+        if (!mem.as_user_range_ok(as, utz, 8)) {
+            return (u64)(-14);
+        }
+        *(volatile u32 *)utz = 0;
+        *(volatile u32 *)(utz + 4) = 0;
+    }
     return 0;
 }
 

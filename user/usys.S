@@ -2,7 +2,7 @@
     .text
     .globl atomic_cmpxchg, atomic_xchg, u_accept, u_arch_prctl, u_bind, u_brk, u_chdir, u_chmod
     .globl u_chown, u_clock_gettime, u_clone, u_close, u_connect, u_dup2, u_epoll_create1
-    .globl u_epoll_ctl, u_epoll_wait, u_eventfd2, u_execve, u_exit
+    .globl u_epoll_ctl, u_epoll_wait, u_eventfd2, u_execve, u_exit, u_fcntl, u_getrandom, u_gettimeofday
     .globl u_fork, u_fstat, u_fsync, u_ftruncate, u_futex, u_getcwd, u_getdents, u_getegid
     .globl u_geteuid, u_getgid, u_getgroups, u_getpeername, u_getpgid, u_getpid, u_getppid, u_getsid
     .globl u_getsockname, u_getsockopt, u_gettid, u_getuid, u_ioctl, u_kill, u_link, u_listen
@@ -38,6 +38,9 @@
     USYSC1 u_alarm, 37
     USYSC1 u_setitimer, 38
     USYSC1 u_clock_gettime, 228
+    USYSC1 u_gettimeofday, 96
+    USYSC1 u_fcntl, 72
+    USYSC1 u_getrandom, 318
     USYSC1 u_nice, 503
     USYSC1 u_nat_channel_create, 504
     USYSC1 u_nat_send, 505

@@ -70,7 +70,7 @@ enum {
     ZERO_INO    = 61,              /* fixed /dev/zero inode */
     NULL_INO    = 62,              /* fixed /dev/null inode */
     CONSOLE_INO = 63,
-    MAX_INODES  = 680,            /* 512 + 32*5 extra /proc/<pid> slots */
+    MAX_INODES  = 808,            /* 512 + 32*5 extra /proc/<pid> slots + 128 for self-host growth */
     MAX_DENTS   = 256,            /* /bin ~115 + /tmp selftest debris + M5 outputs */
     NAME_LEN    = 32,               /* 31 usable chars + NUL */
     NAME_MAX    = 31,
