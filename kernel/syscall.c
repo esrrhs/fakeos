@@ -70,6 +70,10 @@ extern u64 sys_ftruncate(u64 fd, u64 length);
 extern u64 sys_stat(u64 upath, u64 ustat);
 extern u64 sys_lstat(u64 upath, u64 ustat);
 extern u64 sys_fstat(u64 fd, u64 ustat);
+extern u64 sys_openat(u64 dfd, u64 upath, u64 flags, u64 mode);
+extern u64 sys_mkdirat(u64 dfd, u64 upath, u64 mode);
+extern u64 sys_unlinkat(u64 dfd, u64 upath, u64 flags);
+extern u64 sys_renameat(u64 olddfd, u64 uold, u64 newdfd, u64 unew);
 extern u64 sys_newfstatat(u64 dfd, u64 upath, u64 ustat, u64 flags);
 extern u64 sys_utimensat(u64 dfd, u64 upath, u64 utimes, u64 flags);
 extern u64 sys_statfs(u64 upath, u64 ustat);
@@ -241,6 +245,7 @@ enum {
     SC_EXIT_GROUP = 231,
     SC_SYNC = 162,
     SC_FSYNC = 74,
+    SC_FDATASYNC = 75,
     SC_SOCKET = 41,
     SC_CONNECT = 42,
     SC_SENDTO = 44,
@@ -310,7 +315,11 @@ enum {
     SC_STAT = 4,
     SC_FSTAT = 5,
     SC_LSTAT = 6,
+    SC_OPENAT = 257,
+    SC_MKDIRAT = 258,
     SC_NEWFSTATAT = 262,
+    SC_UNLINKAT = 263,
+    SC_RENAMEAT = 264,
     SC_ARCH_PRCTL = 158,
     SC_SET_TID_ADDRESS = 218,
     SC_GETPPID = 110,
@@ -511,7 +520,7 @@ static u64 syscall_dispatch_inner(struct syscall_frame *f) {
     if (f->rax == SC_SYNC) {
         return sys_sync();
     }
-    if (f->rax == SC_FSYNC) {
+    if (f->rax == SC_FSYNC || f->rax == SC_FDATASYNC) {
         return sys_fsync(f->rdi);
     }
     if (f->rax == SC_PING) {
@@ -562,8 +571,20 @@ static u64 syscall_dispatch_inner(struct syscall_frame *f) {
     if (f->rax == SC_FSTAT) {
         return sys_fstat(f->rdi, f->rsi);
     }
+    if (f->rax == SC_OPENAT) {
+        return sys_openat(f->rdi, f->rsi, f->rdx, f->r10);
+    }
+    if (f->rax == SC_MKDIRAT) {
+        return sys_mkdirat(f->rdi, f->rsi, f->rdx);
+    }
     if (f->rax == SC_NEWFSTATAT) {
         return sys_newfstatat(f->rdi, f->rsi, f->rdx, f->r10);
+    }
+    if (f->rax == SC_UNLINKAT) {
+        return sys_unlinkat(f->rdi, f->rsi, f->rdx);
+    }
+    if (f->rax == SC_RENAMEAT) {
+        return sys_renameat(f->rdi, f->rsi, f->rdx, f->r10);
     }
     if (f->rax == SC_UTIMENSAT) {
         return sys_utimensat(f->rdi, f->rsi, f->rdx, f->r10);

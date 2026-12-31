@@ -6,6 +6,7 @@ typedef types.uint8_t  u8;
 typedef types.uint16_t u16;
 typedef types.uint32_t u32;
 typedef types.uint64_t u64;
+typedef types.int64_t  s64;
 
 /* kprintf lives in the kernel package; declaring it extern (instead of
  * importing kernel) keeps the dependency graph acyclic: kernel -> fs -> mem,
@@ -987,11 +988,12 @@ u32 fs_create(const char *path) {
     return ino;
 }
 
-u32 fs_mkdir(const char *path) {
+u32 fs_mkdir_mode(const char *path, u32 mode) {
     char last[NAME_LEN];
     u32 last_n = 0;
     u32 parent = walk_parent(path, last, &last_n, 0);
     u32 ino;
+    u32 perm = (mode != 0) ? (mode & 0x1FF) : 0x1FF;
     if (parent == 0 || last_n == 0) {
         return 0;
     }
@@ -1002,12 +1004,16 @@ u32 fs_mkdir(const char *path) {
     if (ino == 0) {
         return 0;
     }
-    inodes[ino].mode = apply_umask_mode(0x4000, 0x1FF); /* IFDIR|0777 */
+    inodes[ino].mode = apply_umask_mode(0x4000, perm); /* IFDIR|perm */
     if (!dir_add(parent, last, last_n, ino)) {
         inodes[ino].type = INO_FREE;
         return 0;
     }
     return ino;
+}
+
+u32 fs_mkdir(const char *path) {
+    return fs_mkdir_mode(path, 0x1FF);
 }
 
 /* True when an open-file description references the inode. */
@@ -1134,8 +1140,9 @@ u32 fs_unlink(const char *path) {
 }
 
 /* rename(2) within Ramfs: move a directory entry. Replaces an existing
- * regular file or empty directory at newpath. Directories update parent. */
-u32 fs_rename(const char *oldpath, const char *newpath) {
+ * regular file or empty directory at newpath. Directories update parent.
+ * Returns 0 on success or negative Linux -errno. */
+s64 fs_rename_err(const char *oldpath, const char *newpath) {
     char olast[NAME_LEN];
     char nlast[NAME_LEN];
     u32 olast_n = 0;
@@ -1149,44 +1156,48 @@ u32 fs_rename(const char *oldpath, const char *newpath) {
 
     oparent = walk_parent(oldpath, olast, &olast_n, 0);
     nparent = walk_parent(newpath, nlast, &nlast_n, 0);
-    if (oparent == 0 || nparent == 0 || olast_n == 0 || nlast_n == 0) {
-        return 0;
+    if (oparent == 0 || nparent == 0) {
+        return -2; /* -ENOENT */
+    }
+    if (olast_n == 0 || nlast_n == 0) {
+        return -22; /* -EINVAL */
     }
     if (inodes[oparent].type != INO_DIR || inodes[nparent].type != INO_DIR) {
-        return 0;
+        return -20; /* -ENOTDIR */
     }
-    if (olast_n == 1 && olast[0] == '.') return 0;
-    if (olast_n == 2 && olast[0] == '.' && olast[1] == '.') return 0;
-    if (nlast_n == 1 && nlast[0] == '.') return 0;
-    if (nlast_n == 2 && nlast[0] == '.' && nlast[1] == '.') return 0;
+    if (olast_n == 1 && olast[0] == '.') return -22;
+    if (olast_n == 2 && olast[0] == '.' && olast[1] == '.') return -22;
+    if (nlast_n == 1 && nlast[0] == '.') return -22;
+    if (nlast_n == 2 && nlast[0] == '.' && nlast[1] == '.') return -22;
+
+    old_ino = dir_find(oparent, olast, olast_n);
+    if (old_ino == 0) return -2; /* -ENOENT */
 
     if (oparent == nparent && olast_n == nlast_n) {
         u32 same = 1;
         for (k = 0; k < olast_n; k++) {
             if (olast[k] != nlast[k]) { same = 0; break; }
         }
-        if (same) return 1;
+        if (same) return 0;
     }
 
-    old_ino = dir_find(oparent, olast, olast_n);
-    if (old_ino == 0) return 0;
     if (old_ino == ROOT_INO || old_ino == CONSOLE_INO
-        || old_ino == NULL_INO || old_ino == ZERO_INO) return 0;
+        || old_ino == NULL_INO || old_ino == ZERO_INO) return -16; /* -EBUSY */
     if (inodes[old_ino].type == INO_NULL || inodes[old_ino].type == INO_ZERO
         || inodes[old_ino].type == INO_CONSOLE
         || inode_is_proc(inodes[old_ino].type)
         || ino_is_proc_pid_range(old_ino)
-        || old_ino == PROC_MEMINFO_INO) return 0;
+        || old_ino == PROC_MEMINFO_INO) return -16;
     if (proc_dir_ino != 0 && (oparent == proc_dir_ino
-        || oparent == inodes[PROC_STATUS_INO].parent)) return 0;
-    if (proc_refuse_create(nparent, nlast, nlast_n)) return 0;
+        || oparent == inodes[PROC_STATUS_INO].parent)) return -13; /* -EACCES */
+    if (proc_refuse_create(nparent, nlast, nlast_n)) return -13;
 
     if (inodes[old_ino].type == INO_DIR) {
         u32 cur = nparent;
         u32 guard = 0;
-        if (nparent == old_ino) return 0;
+        if (nparent == old_ino) return -22; /* -EINVAL */
         while (cur != ROOT_INO && cur != 0 && guard < 64) {
-            if (cur == old_ino) return 0;
+            if (cur == old_ino) return -22; /* -EINVAL */
             cur = inodes[cur].parent;
             guard++;
         }
@@ -1194,14 +1205,13 @@ u32 fs_rename(const char *oldpath, const char *newpath) {
 
     dest = dir_find(nparent, nlast, nlast_n);
     if (dest != 0) {
-        if (dest == old_ino) return 1;
+        if (dest == old_ino) return 0;
         if (inodes[old_ino].type == INO_DIR) {
-            if (inodes[dest].type != INO_DIR || inodes[dest].ndent != 0) {
-                return 0;
-            }
-            if (inode_is_open(dest)) return 0;
+            if (inodes[dest].type != INO_DIR) return -20; /* -ENOTDIR */
+            if (inodes[dest].ndent != 0) return -39;      /* -ENOTEMPTY */
+            if (inode_is_open(dest)) return -16;          /* -EBUSY */
         } else if (inodes[dest].type == INO_DIR) {
-            return 0;
+            return -21; /* -EISDIR */
         }
     }
 
@@ -1216,10 +1226,10 @@ u32 fs_rename(const char *oldpath, const char *newpath) {
                 break;
             }
         }
-        if (slot >= inodes[nparent].ndent) return 0;
+        if (slot >= inodes[nparent].ndent) return -5;
         inodes[nparent].dents[slot].ino = old_ino;
     } else if (!dir_add(nparent, nlast, nlast_n, old_ino)) {
-        return 0;
+        return -28; /* -ENOSPC */
     }
 
     for (slot = 0; slot < inodes[oparent].ndent; slot++) {
@@ -1246,7 +1256,7 @@ u32 fs_rename(const char *oldpath, const char *newpath) {
                 update_ptr->ndent = back - 1;
             }
         }
-        return 0;
+        return -5;
     }
     for (k = slot; k + 1 < inodes[oparent].ndent; k++) {
         inodes[oparent].dents[k] = inodes[oparent].dents[k + 1];
@@ -1278,7 +1288,11 @@ u32 fs_rename(const char *oldpath, const char *newpath) {
         }
     }
     inodes[old_ino].parent = nparent;
-    return 1;
+    return 0;
+}
+
+u32 fs_rename(const char *oldpath, const char *newpath) {
+    return fs_rename_err(oldpath, newpath) == 0 ? 1 : 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1439,6 +1453,7 @@ u32 fs_file_open_mode(const char *path, u32 flags, u32 creat_mode) {
 }
 
 u32 fs_close(u32 fh) {
+    u32 ino;
     if (fh >= MAX_OPEN_FILES || !opens[fh].used) {
         return 0;
     }
@@ -1454,8 +1469,24 @@ u32 fs_close(u32 fh) {
         opens[fh].snap = 0;
         opens[fh].snap_len = 0;
     }
+    ino = opens[fh].ino;
     opens[fh].used = 0;
     opens[fh].refs = 0;
+    /* Deferred reclaim for unlinked-while-open regular files and symlinks. */
+    if (ino != 0 && ino < MAX_INODES
+        && (inodes[ino].type == INO_FILE || inodes[ino].type == INO_SYMLINK)
+        && inodes[ino].nlink == 0 && !inode_is_open(ino)) {
+        if (inodes[ino].buf != 0 && !inodes[ino].ro) {
+            mem.kfree(inodes[ino].buf);
+            inodes[ino].buf = 0;
+            inodes[ino].cap = 0;
+            inodes[ino].size = 0;
+        }
+        inodes[ino].type = INO_FREE;
+        inodes[ino].parent = 0;
+        inodes[ino].ndent = 0;
+        inodes[ino].nlink = 0;
+    }
     return 1;
 }
 
@@ -1935,7 +1966,9 @@ u32 fs_stat_ino(u32 ino, u32 *mode_out, u64 *size_out, u32 *rdev_out,
     }
     size = inodes[ino].size;
     rdev = 0;
-    nlink = inodes[ino].nlink ? inodes[ino].nlink : 1;
+    nlink = (t == INO_FILE || t == INO_SYMLINK)
+        ? inodes[ino].nlink
+        : (inodes[ino].nlink ? inodes[ino].nlink : 1);
     mode = inodes[ino].mode;
     if (mode == 0) {
         mode = default_mode_for_type(t);
@@ -1969,5 +2002,83 @@ u32 fs_stat_ino(u32 ino, u32 *mode_out, u64 *size_out, u32 *rdev_out,
     if (nlink_out) {
         *nlink_out = nlink;
     }
+    return 1;
+}
+
+/* Reconstruct canonical absolute path of an open ramfs directory handle. */
+u32 fs_dir_path(u32 fh, char *out, u32 cap) {
+    u32 chain[32];
+    u32 depth = 0;
+    u32 cur;
+    u32 n = 0;
+    u32 k;
+    if (fh >= MAX_OPEN_FILES || !opens[fh].used || out == 0 || cap < 2) {
+        return 0;
+    }
+    cur = opens[fh].ino;
+    if (cur == 0 || cur >= MAX_INODES || inodes[cur].type != INO_DIR) {
+        return 0;
+    }
+    if (cur == ROOT_INO) {
+        out[0] = '/';
+        out[1] = 0;
+        return 1;
+    }
+    while (cur != ROOT_INO) {
+        u32 p;
+        if (depth >= 32 || cur == 0 || cur >= MAX_INODES) {
+            return 0;
+        }
+        chain[depth++] = cur;
+        p = inodes[cur].parent;
+        if (p == 0 || p == cur) {
+            return 0;
+        }
+        cur = p;
+    }
+    cur = ROOT_INO;
+    for (k = depth; k > 0; k--) {
+        u32 child = chain[k - 1];
+        const char *nm = 0;
+        char pbuf[16];
+        u32 i;
+        if (ino_is_proc_pid_dir(child)) {
+            u32 pid = inodes[child].proc_pid;
+            u32 len = 0;
+            u32 tmp = pid;
+            char rev[16];
+            if (tmp == 0) {
+                rev[len++] = '0';
+            } else {
+                while (tmp > 0 && len < 15) {
+                    rev[len++] = (char)('0' + (tmp % 10));
+                    tmp /= 10;
+                }
+            }
+            for (i = 0; i < len; i++) {
+                pbuf[i] = rev[len - 1 - i];
+            }
+            pbuf[len] = 0;
+            nm = pbuf;
+        } else {
+            for (i = 0; i < inodes[cur].ndent; i++) {
+                if (inodes[cur].dents[i].ino == child) {
+                    nm = inodes[cur].dents[i].name;
+                    break;
+                }
+            }
+        }
+        if (nm == 0) {
+            return 0;
+        }
+        if (n + 1 >= cap) return 0;
+        out[n++] = '/';
+        for (i = 0; nm[i] != 0; i++) {
+            if (n + 1 >= cap) return 0;
+            out[n++] = nm[i];
+        }
+        cur = child;
+    }
+    out[n] = 0;
     return 1;
 }

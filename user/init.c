@@ -72,6 +72,14 @@ extern long u_epoll_create1(long flags);
 extern long u_epoll_ctl(long epfd, long op, long fd, void *ev);
 extern long u_epoll_wait(long epfd, void *evs, long maxev, long timeout_ms);
 extern long u_newfstatat(long dfd, const char *path, void *statbuf, long flags);
+extern long u_openat(long dfd, const char *path, long flags, long mode);
+extern long u_mkdirat(long dfd, const char *path, long mode);
+extern long u_unlinkat(long dfd, const char *path, long flags);
+extern long u_renameat(long olddfd, const char *oldpath, long newdfd, const char *newpath);
+extern long u_fdatasync(long fd);
+extern long u_dup2(long oldfd, long newfd);
+extern long u_fsync(long fd);
+extern long u_sync(void);
 extern void *signal(int sig, void *handler);
 extern int sigaction(int sig, void *act, void *oldact);
 extern int shm_open(const char *name, int oflag, unsigned int mode);
@@ -4726,6 +4734,430 @@ static void rr_make_sa(unsigned char sa[16], unsigned int port) {
     sa[4] = 127; sa[5] = 0; sa[6] = 0; sa[7] = 1; /* 127.0.0.1 */
 }
 
+
+/* ---- Block 3 foundation E2E probe: open-after-unlink, atomic rename,
+ *      *at dirfd family, and Ext2 persistence / consistency ---------------- */
+static int vfs_write_all(long fd, const char *buf, unsigned long len) {
+    unsigned long done = 0;
+    while (done < len) {
+        long w = u_write(fd, buf + done, len - done);
+        if (w <= 0) return 0;
+        done += (unsigned long)w;
+    }
+    return 1;
+}
+
+static int vfs_read_exact(long fd, char *buf, unsigned long len) {
+    unsigned long done = 0;
+    while (done < len) {
+        long r = u_read(fd, buf + done, len - done);
+        if (r <= 0) return 0;
+        done += (unsigned long)r;
+    }
+    return 1;
+}
+
+static int vfs_get_statfs(const char *path, unsigned long *bfree, unsigned long *ffree) {
+    char sf[120];
+    unsigned long i;
+    for (i = 0; i < 120; i++) sf[i] = 0;
+    if (u_statfs(path, sf) != 0) return 0;
+    *bfree = st_u64(sf, 24);
+    *ffree = st_u64(sf, 48);
+    return 1;
+}
+
+static int vfs_test_open_after_unlink(const char *root, int check_blocks) {
+    char path[96];
+    char st[144];
+    char wbuf[4096];
+    char rbuf[4096];
+    unsigned long bfree0 = 0, ffree0 = 0, bfree1 = 0, ffree1 = 0;
+    long fd, fd2, fd3, rc;
+    unsigned long i;
+
+    if (!vfs_get_statfs(root, &bfree0, &ffree0)) return 10;
+
+    /* Build <root>/vr_uaf.bin */
+    {
+        unsigned long n = 0;
+        const char *sfx = "/vr_uaf.bin";
+        while (root[n]) { path[n] = root[n]; n++; }
+        for (i = 0; sfx[i]; i++) path[n++] = sfx[i];
+        path[n] = 0;
+    }
+    u_unlink(path);
+    if (!vfs_get_statfs(root, &bfree0, &ffree0)) return 11;
+
+    fd = u_open(path, 0x242, 0644); /* O_CREAT|O_RDWR|O_TRUNC */
+    if (fd < 0) return 12;
+    for (i = 0; i < 4096; i++) wbuf[i] = (char)((i * 37 + 11) & 0xFF);
+    for (i = 0; i < 3; i++) {
+        if (!vfs_write_all(fd, wbuf, 4096)) { u_close(fd); return 13; }
+    }
+    fd2 = 25;
+    if (u_dup2(fd, fd2) != fd2) { u_close(fd); return 14; }
+    fd3 = u_open(path, 2, 0); /* O_RDWR separate open */
+    if (fd3 < 0) { u_close(fd2); u_close(fd); return 15; }
+
+    /* Unlink while 3 fds (2 open-file descriptions) reference the inode. */
+    if (u_unlink(path) != 0) return 16;
+    if (u_stat(path, st) == 0) return 17;         /* dir entry must be gone */
+    if (u_open(path, 0, 0) >= 0) return 18;       /* reopen must fail */
+
+    /* fstat must show nlink == 0 and size == 12288. */
+    if (u_fstat(fd, st) != 0) return 19;
+    if (st_u64(st, 16) != 0) return 20;           /* st_nlink == 0 */
+    if (st_u64(st, 48) != 12288) return 21;       /* st_size == 12288 */
+
+    /* Read back via fd after lseek(0). */
+    if (u_lseek(fd, 0, 0) != 0) return 22;
+    for (i = 0; i < 3; i++) {
+        unsigned long k;
+        if (!vfs_read_exact(fd, rbuf, 4096)) return 23;
+        for (k = 0; k < 4096; k++) {
+            if (rbuf[k] != wbuf[k]) return 24;
+        }
+    }
+
+    /* Grow unlinked file by 8 KiB via dup'd fd2. */
+    for (i = 0; i < 4096; i++) wbuf[i] = (char)((i * 53 + 7) & 0xFF);
+    if (u_lseek(fd2, 12288, 0) != 12288) return 25;
+    for (i = 0; i < 2; i++) {
+        if (!vfs_write_all(fd2, wbuf, 4096)) return 26;
+    }
+
+    /* Close fd & fd2; fd3 must still see 20480 bytes via SEEK_END & read. */
+    u_close(fd);
+    u_close(fd2);
+    if (u_fstat(fd3, st) != 0 || st_u64(st, 16) != 0 || st_u64(st, 48) != 20480) return 27;
+    if (u_lseek(fd3, 0, 2) != 20480) return 28;   /* SEEK_END */
+    if (u_lseek(fd3, 12288, 0) != 12288) return 29;
+    for (i = 0; i < 2; i++) {
+        unsigned long k;
+        if (!vfs_read_exact(fd3, rbuf, 4096)) return 30;
+        for (k = 0; k < 4096; k++) {
+            if (rbuf[k] != wbuf[k]) return 31;
+        }
+    }
+
+    /* Fork child inherits fd3; child closes it; parent still reads; parent closes -> reclaimed. */
+    {
+        long pid = u_fork();
+        if (pid < 0) return 32;
+        if (pid == 0) {
+            if (u_fstat(fd3, st) != 0 || st_u64(st, 16) != 0) u_exit(1);
+            u_close(fd3);
+            u_exit(0);
+        }
+        long wst = 0;
+        u_wait4(pid, &wst, 0, 0);
+        if (((wst >> 8) & 0xFF) != 0) return 33;
+    }
+    if (u_fstat(fd3, st) != 0 || st_u64(st, 48) != 20480) return 34;
+
+    /* Close last fd -> inode and data blocks must be reclaimed. */
+    rc = u_close(fd3);
+    if (rc != 0) return 35;
+
+    if (!vfs_get_statfs(root, &bfree1, &ffree1)) return 36;
+    if (ffree1 != ffree0) {
+        printf("[VFS-EXT2] ffree leak on %s: before=%lu after=%lu\n", root, ffree0, ffree1);
+        return 37;
+    }
+    if (check_blocks && bfree1 != bfree0) {
+        printf("[VFS-EXT2] bfree leak on %s: before=%lu after=%lu\n", root, bfree0, bfree1);
+        return 38;
+    }
+    return 0;
+}
+
+static void vfs_join(char *out, const char *root, const char *sfx) {
+    unsigned long n = 0, i = 0;
+    while (root[n]) { out[n] = root[n]; n++; }
+    while (sfx[i]) { out[n++] = sfx[i++]; }
+    out[n] = 0;
+}
+
+static int vfs_test_rename(const char *root, int check_blocks) {
+    char p_src[96], p_dst[96], p_d1[96], p_sub[96], p_ch[96], p_d2[96], p_mov[96], p_mov_ch[96];
+    char p_dotdot[96], p_emp[96], p_ne[96], p_ne_f[96], p_desc[96];
+    char st1[144], st2[144];
+    char buf[64];
+    unsigned long bfree0 = 0, ffree0 = 0, bfree1 = 0, ffree1 = 0;
+    long old_fd, fd, r;
+    unsigned long nlink_d1_before, nlink_d2_before;
+
+    vfs_join(p_src, root, "/vr_rsrc");
+    vfs_join(p_dst, root, "/vr_rdst");
+    vfs_join(p_d1, root, "/vr_d1");
+    vfs_join(p_sub, root, "/vr_d1/sub");
+    vfs_join(p_ch, root, "/vr_d1/sub/child");
+    vfs_join(p_d2, root, "/vr_d2");
+    vfs_join(p_mov, root, "/vr_d2/subm");
+    vfs_join(p_mov_ch, root, "/vr_d2/subm/child");
+    vfs_join(p_dotdot, root, "/vr_d2/subm/..");
+    vfs_join(p_emp, root, "/vr_emp");
+    vfs_join(p_ne, root, "/vr_ne");
+    vfs_join(p_ne_f, root, "/vr_ne/f");
+    vfs_join(p_desc, root, "/vr_d2/subm/self");
+
+    /* 1. Atomic rename overwriting an open target file. */
+    if (!vfs_get_statfs(root, &bfree0, &ffree0)) return 40;
+    old_fd = u_open(p_dst, 0x242, 0644);
+    if (old_fd < 0 || !vfs_write_all(old_fd, "OLD-TARGET-CONTENT", 18)) return 41;
+    fd = u_open(p_src, 0x242, 0644);
+    if (fd < 0 || !vfs_write_all(fd, "NEW-ATOMIC-DATA", 15)) return 42;
+    u_close(fd);
+
+    r = u_rename(p_src, p_dst);
+    if (r != 0) return 43;
+    if (u_stat(p_src, st1) == 0) return 44; /* src gone */
+
+    /* New path sees NEW-ATOMIC-DATA. */
+    fd = u_open(p_dst, 0, 0);
+    if (fd < 0 || !vfs_read_exact(fd, buf, 15)) return 45;
+    buf[15] = 0;
+    if (strcmp(buf, "NEW-ATOMIC-DATA") != 0) return 46;
+    u_close(fd);
+
+    /* Old open fd STILL sees OLD-TARGET-CONTENT and nlink==0. */
+    if (u_fstat(old_fd, st1) != 0 || st_u64(st1, 16) != 0) return 47;
+    if (u_lseek(old_fd, 0, 0) != 0 || !vfs_read_exact(old_fd, buf, 18)) return 48;
+    buf[18] = 0;
+    if (strcmp(buf, "OLD-TARGET-CONTENT") != 0) return 49;
+    u_close(old_fd);
+
+    /* Remove remaining p_dst and verify zero block/inode leak. */
+    if (u_unlink(p_dst) != 0) return 50;
+    if (!vfs_get_statfs(root, &bfree1, &ffree1)) return 51;
+    if (ffree1 != ffree0) return 52;
+    if (check_blocks && bfree1 != bfree0) return 53;
+
+    /* 2. Cross-directory move of directory + ".." + parent nlink + error codes. */
+    if (u_mkdir(p_d1) != 0 || u_mkdir(p_sub) != 0 || u_mkdir(p_d2) != 0) return 54;
+    fd = u_open(p_ch, 0x242, 0644);
+    if (fd < 0 || !vfs_write_all(fd, "child-ok", 8)) return 55;
+    u_close(fd);
+    if (u_stat(p_d1, st1) != 0 || u_stat(p_d2, st2) != 0) return 56;
+    nlink_d1_before = st_u64(st1, 16);
+    nlink_d2_before = st_u64(st2, 16);
+
+    /* Move d1/sub -> d2/subm */
+    if (u_rename(p_sub, p_mov) != 0) return 57;
+    if (u_stat(p_d1, st1) != 0 || u_stat(p_d2, st2) != 0) return 58;
+    if (st_u64(st1, 16) != nlink_d1_before - 1) return 59;
+    if (st_u64(st2, 16) != nlink_d2_before + 1) return 60;
+
+    /* Check ".." of moved dir resolves to d2's inode. */
+    if (u_stat(p_dotdot, st1) != 0 || st_u64(st1, 8) != st_u64(st2, 8)) return 61;
+
+    /* Check child file survived inside moved dir. */
+    fd = u_open(p_mov_ch, 0, 0);
+    if (fd < 0 || !vfs_read_exact(fd, buf, 8)) return 62;
+    buf[8] = 0;
+    if (strcmp(buf, "child-ok") != 0) return 63;
+    u_close(fd);
+
+    /* Error cases: */
+    /* (a) dir into itself / descendant -> -EINVAL (-22) */
+    if (u_rename(p_mov, p_desc) != -22) return 64;
+    /* (b) file over dir -> -EISDIR (-21) */
+    if (u_rename(p_mov_ch, p_d1) != -21) return 65;
+    /* (c) dir over file -> -ENOTDIR (-20) */
+    if (u_rename(p_d1, p_mov_ch) != -20) return 66;
+    /* (d) dir over non-empty dir -> -ENOTEMPTY (-39) */
+    if (u_mkdir(p_ne) != 0) return 67;
+    fd = u_open(p_ne_f, 0x242, 0644);
+    if (fd < 0) return 68;
+    u_close(fd);
+    if (u_rename(p_d1, p_ne) != -39) return 69;
+    /* (e) empty dir over empty dir -> succeeds (0) */
+    if (u_mkdir(p_emp) != 0) return 70;
+    if (u_rename(p_d1, p_emp) != 0) return 71;
+    /* (f) missing src -> -ENOENT (-2) */
+    if (u_rename(p_d1, p_emp) != -2) return 72;
+
+    /* Cleanup */
+    u_unlink(p_ne_f); u_rmdir(p_ne);
+    u_rmdir(p_emp);
+    u_unlink(p_mov_ch); u_rmdir(p_mov); u_rmdir(p_d2);
+    return 0;
+}
+
+static int vfs_test_at_family(const char *root) {
+    char p_base[96], p_abs[96], p_lnk_tgt[96];
+    char st[144], buf[32];
+    long dfd, fd, r;
+
+    vfs_join(p_base, root, "/vr_at");
+    vfs_join(p_abs, root, "/vr_at/sub/b.txt");
+    vfs_join(p_lnk_tgt, root, "/vr_at/sub/b.txt");
+    if (u_mkdir(p_base) != 0) return 80;
+    dfd = u_open(p_base, 0, 0); /* O_RDONLY on dir */
+    if (dfd < 0) return 81;
+
+    /* mkdirat */
+    if (u_mkdirat(dfd, "sub", 0750) != 0) { u_close(dfd); return 82; }
+    if (u_newfstatat(dfd, "sub", st, 0) != 0) { u_close(dfd); return 83; }
+    if ((st_u32(st, 24) & 0xF000) != 0x4000) { u_close(dfd); return 84; }
+
+    /* openat create + write */
+    fd = u_openat(dfd, "sub/a.txt", 0x242, 0640);
+    if (fd < 0 || !vfs_write_all(fd, "AT-HELLO", 8)) { u_close(dfd); return 85; }
+    u_fdatasync(fd);
+    u_close(fd);
+
+    /* renameat */
+    if (u_renameat(dfd, "sub/a.txt", dfd, "sub/b.txt") != 0) { u_close(dfd); return 86; }
+    if (u_newfstatat(dfd, "sub/a.txt", st, 0) >= 0) { u_close(dfd); return 87; }
+    if (u_newfstatat(dfd, "sub/b.txt", st, 0) != 0 || st_u64(st, 48) != 8) { u_close(dfd); return 88; }
+
+    /* symlink + fstatat AT_SYMLINK_NOFOLLOW (0x100) vs follow (0) */
+    {
+        char p_lnk[96];
+        vfs_join(p_lnk, root, "/vr_at/sub/lnk");
+        if (u_symlink("b.txt", p_lnk) != 0) { u_close(dfd); return 89; }
+    }
+    if (u_newfstatat(dfd, "sub/lnk", st, 0x100) != 0) { u_close(dfd); return 90; }
+    if ((st_u32(st, 24) & 0xF000) != 0xA000) { u_close(dfd); return 91; } /* S_IFLNK */
+    if (u_newfstatat(dfd, "sub/lnk", st, 0) != 0) { u_close(dfd); return 92; }
+    if ((st_u32(st, 24) & 0xF000) != 0x8000) { u_close(dfd); return 93; } /* S_IFREG */
+
+    /* Absolute path ignores invalid dfd (59). */
+    fd = u_openat(59, p_abs, 0, 0);
+    if (fd < 0 || !vfs_read_exact(fd, buf, 8)) { u_close(dfd); return 94; }
+    buf[8] = 0;
+    if (strcmp(buf, "AT-HELLO") != 0) { u_close(fd); u_close(dfd); return 95; }
+
+    /* Non-directory dfd (fd is regular file) -> -ENOTDIR (-20). */
+    if (u_openat(fd, "x", 0, 0) != -20) return 96;
+    if (u_mkdirat(fd, "x", 0755) != -20) return 97;
+    if (u_unlinkat(fd, "x", 0) != -20) return 98;
+    if (u_renameat(fd, "x", dfd, "y") != -20) return 99;
+    if (u_newfstatat(fd, "x", st, 0) != -20) return 100;
+    u_close(fd);
+
+    /* Invalid dfd (59) with relative path -> -EBADF (-9). */
+    if (u_openat(59, "sub/b.txt", 0, 0) != -9) return 101;
+    if (u_mkdirat(59, "sub/z", 0755) != -9) return 102;
+    if (u_unlinkat(59, "sub/b.txt", 0) != -9) return 103;
+    if (u_renameat(59, "sub/b.txt", dfd, "sub/c.txt") != -9) return 104;
+    if (u_newfstatat(59, "sub/b.txt", st, 0) != -9) return 105;
+
+    /* AT_FDCWD (-100) relative path */
+    if (u_chdir(p_base) != 0) return 106;
+    if (u_newfstatat(-100, "sub/b.txt", st, 0) != 0 || st_u64(st, 48) != 8) return 107;
+    u_chdir("/");
+
+    /* unlinkat file + symlink + AT_REMOVEDIR (0x200) */
+    if (u_unlinkat(dfd, "sub/lnk", 0) != 0) return 108;
+    if (u_unlinkat(dfd, "sub/b.txt", 0) != 0) return 109;
+    r = u_unlinkat(dfd, "sub", 0x200);
+    if (r != 0) return 110;
+    u_close(dfd);
+    if (u_rmdir(p_base) != 0) return 111;
+    return 0;
+}
+
+static int vfs_ext2_robust_probe(void) {
+    int rc;
+    long fd, old_fd, dfd;
+
+    /* 1. open-after-unlink on ramfs and Ext2 */
+    rc = vfs_test_open_after_unlink("/tmp", 0);
+    if (rc != 0) { printf("[VFS-EXT2][FAIL] ramfs open-after-unlink rc=%d\n", rc); return rc; }
+    rc = vfs_test_open_after_unlink("/mnt", 1);
+    if (rc != 0) { printf("[VFS-EXT2][FAIL] ext2 open-after-unlink rc=%d\n", rc); return rc; }
+    puts("[VFS-EXT2] PASS open-after-unlink (ramfs + ext2, dup/multi-fd/grow/fork/reclaim)");
+
+    /* 2. atomic rename on ramfs and Ext2 + cross-fs EXDEV */
+    rc = vfs_test_rename("/tmp", 0);
+    if (rc != 0) { printf("[VFS-EXT2][FAIL] ramfs rename rc=%d\n", rc); return rc; }
+    rc = vfs_test_rename("/mnt", 1);
+    if (rc != 0) { printf("[VFS-EXT2][FAIL] ext2 rename rc=%d\n", rc); return rc; }
+    {
+        long f = u_open("/tmp/vr_xdev", 0x242, 0644);
+        if (f < 0) return 120;
+        u_close(f);
+        if (u_rename("/tmp/vr_xdev", "/mnt/vr_xdev") != -18) {
+            puts("[VFS-EXT2][FAIL] cross-fs EXDEV");
+            return 121;
+        }
+        u_unlink("/tmp/vr_xdev");
+    }
+    puts("[VFS-EXT2] PASS atomic rename (ramfs + ext2, open-target/cross-dir/dotdot/errnos)");
+
+    /* 3. *at dirfd family on ramfs and Ext2 */
+    rc = vfs_test_at_family("/tmp");
+    if (rc != 0) { printf("[VFS-EXT2][FAIL] ramfs *at rc=%d\n", rc); return rc; }
+    rc = vfs_test_at_family("/mnt");
+    if (rc != 0) { printf("[VFS-EXT2][FAIL] ext2 *at rc=%d\n", rc); return rc; }
+    puts("[VFS-EXT2] PASS *at dirfd family (openat/mkdirat/unlinkat/renameat/fstatat)");
+
+    /* 4. Stage persistent Ext2 artifacts for cold-reboot verification */
+    old_fd = u_open("/mnt/persist_replaced.txt", 0x242, 0644);
+    if (old_fd < 0 || !vfs_write_all(old_fd, "STALE-BEFORE-RENAME", 19)) return 130;
+    fd = u_open("/mnt/persist_tmp.txt", 0x242, 0644);
+    if (fd < 0 || !vfs_write_all(fd, "ATOMIC-PERSIST-V2", 17)) return 131;
+    u_close(fd);
+    if (u_rename("/mnt/persist_tmp.txt", "/mnt/persist_replaced.txt") != 0) return 132;
+    u_close(old_fd);
+
+    if (u_mkdir("/mnt/persist_src") != 0 || u_mkdir("/mnt/persist_src/moved_dir") != 0
+        || u_mkdir("/mnt/persist_dst") != 0) return 133;
+    fd = u_open("/mnt/persist_src/moved_dir/note.txt", 0x242, 0644);
+    if (fd < 0 || !vfs_write_all(fd, "MOVED-DIR-PERSIST", 17)) return 134;
+    u_close(fd);
+    if (u_rename("/mnt/persist_src/moved_dir", "/mnt/persist_dst/moved_dir") != 0) return 135;
+    u_rmdir("/mnt/persist_src");
+
+    dfd = u_open("/mnt", 0, 0);
+    if (dfd < 0 || u_mkdirat(dfd, "persist_at", 0755) != 0) return 136;
+    fd = u_openat(dfd, "persist_at/file.txt", 0x242, 0644);
+    if (fd < 0 || !vfs_write_all(fd, "AT-PERSIST-OK", 13)) return 137;
+    if (u_fdatasync(fd) != 0 || u_fsync(fd) != 0) return 138;
+    u_close(fd);
+    u_close(dfd);
+    u_sync();
+
+    puts("[VFS-EXT2] PASS all Block 3 boot1 checks");
+    return 0;
+}
+
+static int vfs_ext2_verify_probe(void) {
+    char buf[64], st1[144], st2[144];
+    long fd;
+
+    fd = u_open("/mnt/persist_replaced.txt", 0, 0);
+    if (fd < 0 || !vfs_read_exact(fd, buf, 17)) return 201;
+    buf[17] = 0;
+    u_close(fd);
+    if (strcmp(buf, "ATOMIC-PERSIST-V2") != 0) return 202;
+
+    fd = u_open("/mnt/persist_dst/moved_dir/note.txt", 0, 0);
+    if (fd < 0 || !vfs_read_exact(fd, buf, 17)) return 203;
+    buf[17] = 0;
+    u_close(fd);
+    if (strcmp(buf, "MOVED-DIR-PERSIST") != 0) return 204;
+
+    if (u_stat("/mnt/persist_dst", st1) != 0
+        || u_stat("/mnt/persist_dst/moved_dir/..", st2) != 0
+        || st_u64(st1, 8) != st_u64(st2, 8)) return 205;
+
+    fd = u_open("/mnt/persist_at/file.txt", 0, 0);
+    if (fd < 0 || !vfs_read_exact(fd, buf, 13)) return 206;
+    buf[13] = 0;
+    u_close(fd);
+    if (strcmp(buf, "AT-PERSIST-OK") != 0) return 207;
+
+    if (u_stat("/mnt/persist_tmp.txt", st1) == 0) return 208;
+    if (u_stat("/mnt/vr_uaf.bin", st1) == 0) return 209;
+
+    puts("[VFS-EXT2] PASS all Block 3 reboot persistence checks");
+    return 0;
+}
+
 static int rtc_rng_net_probe(void) {
     /* ---- 1. CMOS RTC wall clock (CLOCK_REALTIME + gettimeofday) ---- */
     {
@@ -5152,6 +5584,8 @@ int main(int argc, char **argv) {
     if(argc==2 && strcmp(argv[1],"--vdso")==0)return vdso_probe();
     if(argc==2 && strcmp(argv[1],"--gfx-input-shm")==0)return gfx_input_shm_probe();
     if(argc==2 && strcmp(argv[1],"--rtc-rng-net")==0)return rtc_rng_net_probe();
+    if(argc==2 && strcmp(argv[1],"--vfs-ext2-robust")==0)return vfs_ext2_robust_probe();
+    if(argc==2 && strcmp(argv[1],"--vfs-ext2-verify")==0)return vfs_ext2_verify_probe();
     if(argc==2 && strcmp(argv[1],"--rlimit")==0)return rlimit_probe();
     if(argc==2 && strcmp(argv[1],"--net-raw")==0)return net_raw_probe();
     char *sh_argv[2];

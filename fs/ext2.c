@@ -6,6 +6,7 @@ typedef types.uint8_t  u8;
 typedef types.uint16_t u16;
 typedef types.uint32_t u32;
 typedef types.uint64_t u64;
+typedef types.int64_t  s64;
 
 extern void kprintf(const char *fmt, ...);
 extern u32 sched_umask_get(void);
@@ -983,6 +984,7 @@ static u32 alloc_inode_num(void) {
             if (!bitmap_test(blk_buf, bit)) {
                 bitmap_set(blk_buf, bit);
                 if (!bwrite(bg.inode_bitmap, blk_buf)) return 0;
+                jl_desc_add(bg.inode_bitmap);
                 if (bg.free_inodes > 0) bg.free_inodes--;
                 bg_store(g, &bg);
                 if (sb.free_inodes > 0) sb.free_inodes--;
@@ -1003,8 +1005,10 @@ static void free_inode_bit(u32 ino) {
     if (!bg_load(g, &bg)) return;
     bit = (ino - 1) % sb.inodes_per_group;
     if (!bread(bg.inode_bitmap, blk_buf)) return;
+    if (!bitmap_test(blk_buf, bit)) return;
     bitmap_clr(blk_buf, bit);
     bwrite(bg.inode_bitmap, blk_buf);
+    jl_desc_add(bg.inode_bitmap);
     bg.free_inodes++;
     bg_store(g, &bg);
     sb.free_inodes++;
@@ -1031,6 +1035,7 @@ static void free_block_bit(u32 blk) {
     base = sb.first_data_block + g * sb.blocks_per_group;
     local = (sb.groups_count == 1) ? blk : (blk - base);
     if (!bread(bg.block_bitmap, blk_buf)) return;
+    if (!bitmap_test(blk_buf, local)) return;
     bitmap_clr(blk_buf, local);
     bwrite(bg.block_bitmap, blk_buf);
     jl_desc_add(bg.block_bitmap);
@@ -2049,8 +2054,12 @@ u32 ext2_open_mode(const char *path, u32 flags, u32 creat_mode) {
             wr32(ino_raw + I_SIZE_LO, 0);
             wr32(ino_raw + I_BLOCKS, 0);
             ext2_stamp_new(ino_raw);
-            if (!inode_write(neu, ino_raw)) { jl_commit(); return 0; }
+            if (!inode_write(neu, ino_raw)) { free_inode_bit(neu); jl_commit(); return 0; }
             if (!dir_add(parent, last, last_n, neu, EXT2_FT_REG)) {
+                u32 z;
+                for (z = 0; z < 128; z++) ino_raw[z] = 0;
+                inode_write(neu, ino_raw);
+                free_inode_bit(neu);
                 jl_commit();
                 return 0;
             }
@@ -2092,8 +2101,19 @@ void ext2_file_retain(u32 fh) {
     { struct ext2_open *update_ptr = &opens[s]; update_ptr->refs = update_ptr->refs + (1); }
 }
 
+static u32 inode_dispose_file(u32 victim);
+
+static u32 ext2_inode_is_open(u32 ino) {
+    u32 i;
+    for (i = 0; i < MAX_OPEN; i++) {
+        if (opens[i].used && opens[i].ino == ino) return 1;
+    }
+    return 0;
+}
+
 u32 ext2_close(u32 fh) {
     u32 s;
+    u32 ino;
     if (!ext2_fh_is(fh)) return 0;
     s = fh_slot(fh);
     if (s >= MAX_OPEN || !opens[s].used) return 0;
@@ -2101,8 +2121,22 @@ u32 ext2_close(u32 fh) {
         { struct ext2_open *update_ptr = &opens[s]; update_ptr->refs = update_ptr->refs - (1); }
         return 1;
     }
+    ino = opens[s].ino;
     opens[s].refs = 0;
     opens[s].used = 0;
+    /* Deferred reclaim when the last open handle to an unlinked file closes. */
+    if (sb.mounted && ino != 0 && !ext2_inode_is_open(ino)) {
+        u8 raw[128];
+        if (inode_read(ino, raw)) {
+            u16 mode = rd16(raw + I_MODE);
+            u16 links = rd16(raw + I_LINKS);
+            if (mode != 0 && links == 0 && (mode & EXT2_S_IFMT) != EXT2_S_IFDIR) {
+                jl_begin();
+                inode_dispose_file(ino);
+                jl_commit();
+            }
+        }
+    }
     return 1;
 }
 
@@ -2552,7 +2586,13 @@ u64 ext2_lseek(u32 fh, u64 off, u32 whence) {
     if (s >= MAX_OPEN || !opens[s].used) return (u64)(-1);
     if (whence == SEEK_SET) neu = off;
     else if (whence == SEEK_CUR) neu = opens[s].off + off;
-    else if (whence == SEEK_END) neu = opens[s].size + off;
+    else if (whence == SEEK_END) {
+        u8 raw[128];
+        if (inode_read(opens[s].ino, raw)) {
+            opens[s].size = rd32(raw + I_SIZE_LO);
+        }
+        neu = opens[s].size + off;
+    }
     else return (u64)(-1);
     opens[s].off = neu;
     return neu;
@@ -2705,7 +2745,7 @@ u64 ext2_getdents(u32 fh, char *kbuf, u64 len) {
     return produced;
 }
 
-u32 ext2_mkdir(const char *path) {
+u32 ext2_mkdir_mode(const char *path, u32 mode) {
     const char *rel;
     char last[NAME_MAX + 1];
     u32 last_n;
@@ -2713,6 +2753,7 @@ u32 ext2_mkdir(const char *path) {
     u32 neu;
     u32 k;
     u32 phys;
+    u32 perm = (mode != 0) ? (mode & 0x1FF) : 0x1FF;
     if (!sb.mounted) return 0;
     rel = persist_rel(path);
     if (rel == 0 || rel[0] == 0) return 0;
@@ -2723,12 +2764,12 @@ u32 ext2_mkdir(const char *path) {
     neu = alloc_inode_num();
     if (neu == 0) { jl_commit(); return 0; }
     for (k = 0; k < 128; k++) ino_raw[k] = 0;
-    wr16(ino_raw + I_MODE, ext2_creat_mode(EXT2_S_IFDIR, 0x1FF));
+    wr16(ino_raw + I_MODE, ext2_creat_mode(EXT2_S_IFDIR, perm));
     wr16(ino_raw + I_LINKS, 2);                /* . and parent link */
     wr32(ino_raw + I_SIZE_LO, sb.block_size);
     ext2_stamp_new(ino_raw);
     phys = alloc_block();
-    if (phys == 0) { jl_commit(); return 0; }
+    if (phys == 0) { free_inode_bit(neu); jl_commit(); return 0; }
     wr32(ino_raw + I_BLOCK, phys);
     wr32(ino_raw + I_BLOCKS, sb.block_size / 512);
     /* Build . and .. entries. */
@@ -2744,15 +2785,25 @@ u32 ext2_mkdir(const char *path) {
     blk_buf[19] = EXT2_FT_DIR;
     blk_buf[20] = '.';
     blk_buf[21] = '.';
-    if (!bwrite(phys, blk_buf)) { jl_commit(); return 0; }
-    if (!inode_write(neu, ino_raw)) { jl_commit(); return 0; }
-    if (!dir_add(parent, last, last_n, neu, EXT2_FT_DIR)) { jl_commit(); return 0; }
+    if (!bwrite(phys, blk_buf) || !inode_write(neu, ino_raw)
+        || !dir_add(parent, last, last_n, neu, EXT2_FT_DIR)) {
+        for (k = 0; k < 128; k++) ino_raw[k] = 0;
+        inode_write(neu, ino_raw);
+        free_block_bit(phys);
+        free_inode_bit(neu);
+        jl_commit();
+        return 0;
+    }
     /* Bump parent link count. */
     if (!inode_read(parent, ino_raw)) { jl_commit(); return 0; }
     wr16(ino_raw + I_LINKS, (u16)(rd16(ino_raw + I_LINKS) + 1));
     if (!inode_write(parent, ino_raw)) { jl_commit(); return 0; }
     jl_commit();
     return 1;
+}
+
+u32 ext2_mkdir(const char *path) {
+    return ext2_mkdir_mode(path, 0x1FF);
 }
 
 static u32 dir_is_empty(u32 dir_ino) {
@@ -2784,6 +2835,8 @@ static u32 dir_is_empty(u32 dir_ino) {
     return 1;
 }
 
+static u32 inode_drop_link(u32 victim);
+
 u32 ext2_unlink(const char *path) {
     const char *rel;
     char last[NAME_MAX + 1];
@@ -2791,8 +2844,6 @@ u32 ext2_unlink(const char *path) {
     u32 parent;
     u32 victim;
     u32 mode;
-    u32 b;
-    u16 links;
     if (!sb.mounted) return 0;
     rel = persist_rel(path);
     if (rel == 0 || rel[0] == 0) return 0;
@@ -2806,21 +2857,7 @@ u32 ext2_unlink(const char *path) {
     }
     jl_begin();
     if (!dir_remove(parent, last, last_n, &victim)) { jl_commit(); return 0; }
-    if (!inode_read(victim, ino_raw)) { jl_commit(); return 0; }
-    links = rd16(ino_raw + I_LINKS);
-    if (links > 1) {
-        wr16(ino_raw + I_LINKS, (u16)(links - 1));
-        if (!inode_write(victim, ino_raw)) { jl_commit(); return 0; }
-        jl_commit();
-        return 1;
-    }
-    /* Last link: free data (skip fast-symlink i_block[] bytes) and inode. */
-    if (!((mode & EXT2_S_IFMT) == EXT2_S_IFLNK && rd32(ino_raw + I_BLOCKS) == 0)) {
-        inode_free_all_blocks(ino_raw);
-    }
-    for (b = 0; b < 128; b++) ino_raw[b] = 0;
-    inode_write(victim, ino_raw);
-    free_inode_bit(victim);
+    if (!inode_drop_link(victim)) { jl_commit(); return 0; }
     jl_commit();
     return 1;
 }
@@ -2846,8 +2883,8 @@ u32 ext2_rmdir(const char *path) {
     jl_begin();
     if (!dir_remove(parent, last, last_n, &victim)) { jl_commit(); return 0; }
     if (!inode_read(victim, ino_raw)) { jl_commit(); return 0; }
-    phys = rd32(ino_raw + I_BLOCK);
-    if (phys) free_block_bit(phys);
+    (void)phys;
+    inode_free_all_blocks(ino_raw);
     /* Drop parent ".." link. */
     if (inode_read(parent, ino_raw)) {
         u16 links = rd16(ino_raw + I_LINKS);
@@ -2909,7 +2946,8 @@ static u32 inode_dispose_file(u32 victim) {
     return 1;
 }
 
-/* Drop one hard link; free inode+data only when I_LINKS reaches 0. */
+/* Drop one hard link; free inode+data only when I_LINKS reaches 0 and no
+ * open file handle still references the inode (deferred reclaim on close). */
 static u32 inode_drop_link(u32 victim) {
     u16 links;
     if (!inode_read(victim, ino_raw)) return 0;
@@ -2918,13 +2956,18 @@ static u32 inode_drop_link(u32 victim) {
         wr16(ino_raw + I_LINKS, (u16)(links - 1));
         return inode_write(victim, ino_raw);
     }
+    if (ext2_inode_is_open(victim)) {
+        wr16(ino_raw + I_LINKS, 0);
+        return inode_write(victim, ino_raw);
+    }
     return inode_dispose_file(victim);
 }
 
-/* rename(2): same-volume Ext2 move. Regular files and directories.
- * Replaces an existing regular file or empty directory at newpath.
- * Cross-directory directory moves update ".." and parent link counts. */
-u32 ext2_rename(const char *oldpath, const char *newpath) {
+/* rename(2): same-volume Ext2 move. Regular files, symlinks, and directories.
+ * Replaces an existing regular file/symlink or empty directory at newpath.
+ * Cross-directory directory moves update ".." and parent link counts.
+ * Returns 0 on success or negative Linux -errno. */
+s64 ext2_rename_err(const char *oldpath, const char *newpath) {
     const char *orel;
     const char *nrel;
     char olast[NAME_MAX + 1];
@@ -2942,19 +2985,22 @@ u32 ext2_rename(const char *oldpath, const char *newpath) {
     u32 dest_ino = 0;
     u8 dest_ft = EXT2_FT_REG;
 
-    if (!sb.mounted) return 0;
+    if (!sb.mounted) return -2;
     orel = persist_rel(oldpath);
     nrel = persist_rel(newpath);
-    if (orel == 0 || nrel == 0) return 0;
-    if (orel[0] == 0 || nrel[0] == 0) return 0; /* refuse volume root */
+    if (orel == 0 || nrel == 0) return -18; /* -EXDEV */
+    if (orel[0] == 0 || nrel[0] == 0) return -22; /* refuse volume root (-EINVAL) */
 
     oparent = walk_parent(orel, olast, &olast_n);
     nparent = walk_parent(nrel, nlast, &nlast_n);
-    if (oparent == 0 || nparent == 0 || olast_n == 0 || nlast_n == 0) return 0;
-    if (olast_n == 1 && olast[0] == '.') return 0;
-    if (olast_n == 2 && olast[0] == '.' && olast[1] == '.') return 0;
-    if (nlast_n == 1 && nlast[0] == '.') return 0;
-    if (nlast_n == 2 && nlast[0] == '.' && nlast[1] == '.') return 0;
+    if (oparent == 0 || nparent == 0) return -2; /* -ENOENT */
+    if (olast_n == 0 || nlast_n == 0) return -22;
+    if (olast_n == 1 && olast[0] == '.') return -22;
+    if (olast_n == 2 && olast[0] == '.' && olast[1] == '.') return -22;
+    if (nlast_n == 1 && nlast[0] == '.') return -22;
+    if (nlast_n == 2 && nlast[0] == '.' && nlast[1] == '.') return -22;
+
+    if (!dir_find(oparent, olast, olast_n, &old_ino)) return -2; /* -ENOENT */
 
     /* Same directory entry: no-op success. */
     if (oparent == nparent && olast_n == nlast_n) {
@@ -2963,37 +3009,40 @@ u32 ext2_rename(const char *oldpath, const char *newpath) {
         for (i = 0; i < olast_n; i++) {
             if (olast[i] != nlast[i]) { same = 0; break; }
         }
-        if (same) return 1;
+        if (same) return 0;
     }
 
-    if (!dir_find(oparent, olast, olast_n, &old_ino)) return 0;
-    if (!inode_read(old_ino, ino_raw)) return 0;
+    if (!inode_read(old_ino, ino_raw)) return -5;
     mode = rd16(ino_raw + I_MODE);
     is_dir = ((mode & EXT2_S_IFMT) == EXT2_S_IFDIR) ? 1 : 0;
-    if ((mode & EXT2_S_IFMT) != EXT2_S_IFDIR
-        && (mode & EXT2_S_IFMT) != EXT2_S_IFREG) {
-        return 0;
+    if ((mode & EXT2_S_IFMT) == EXT2_S_IFDIR) {
+        ftype = (u8)EXT2_FT_DIR;
+    } else if ((mode & EXT2_S_IFMT) == EXT2_S_IFREG) {
+        ftype = (u8)EXT2_FT_REG;
+    } else if ((mode & EXT2_S_IFMT) == EXT2_S_IFLNK) {
+        ftype = (u8)EXT2_FT_SYMLINK;
+    } else {
+        return -22;
     }
-    ftype = is_dir ? (u8)EXT2_FT_DIR : (u8)EXT2_FT_REG;
 
     if (is_dir) {
         /* Cannot move a directory into itself or a descendant. */
-        if (nparent == old_ino || ino_under(nparent, old_ino)) return 0;
+        if (nparent == old_ino || ino_under(nparent, old_ino)) return -22; /* -EINVAL */
     }
 
     if (dir_find(nparent, nlast, nlast_n, &new_ino)) {
         u32 dmode;
         dest_exists = 1;
         dest_ino = new_ino;
-        if (dest_ino == old_ino) return 1; /* hard-link alias / same file */
-        if (!inode_read(dest_ino, ino_raw)) return 0;
+        if (dest_ino == old_ino) return 0; /* hard-link alias / same file */
+        if (!inode_read(dest_ino, ino_raw)) return -5;
         dmode = rd16(ino_raw + I_MODE);
         if (is_dir) {
-            if ((dmode & EXT2_S_IFMT) != EXT2_S_IFDIR) return 0;
-            if (!dir_is_empty(dest_ino)) return 0;
+            if ((dmode & EXT2_S_IFMT) != EXT2_S_IFDIR) return -20; /* -ENOTDIR */
+            if (!dir_is_empty(dest_ino)) return -39;               /* -ENOTEMPTY */
             dest_ft = (u8)EXT2_FT_DIR;
         } else {
-            if ((dmode & EXT2_S_IFMT) == EXT2_S_IFDIR) return 0;
+            if ((dmode & EXT2_S_IFMT) == EXT2_S_IFDIR) return -21; /* -EISDIR */
             if ((dmode & EXT2_S_IFMT) == EXT2_S_IFLNK) dest_ft = (u8)EXT2_FT_SYMLINK;
             else dest_ft = (u8)EXT2_FT_REG;
         }
@@ -3007,11 +3056,11 @@ u32 ext2_rename(const char *oldpath, const char *newpath) {
     if (dest_exists) {
         if (!dir_retarget(nparent, nlast, nlast_n, old_ino, ftype)) {
             jl_commit();
-            return 0;
+            return -5;
         }
     } else if (!dir_add(nparent, nlast, nlast_n, old_ino, ftype)) {
         jl_commit();
-        return 0;
+        return -28; /* -ENOSPC */
     }
     {
         u32 junk;
@@ -3022,7 +3071,7 @@ u32 ext2_rename(const char *oldpath, const char *newpath) {
                 dir_remove(nparent, nlast, nlast_n, &junk);
             }
             jl_commit();
-            return 0;
+            return -5;
         }
     }
     if (is_dir && oparent != nparent) {
@@ -3044,30 +3093,28 @@ u32 ext2_rename(const char *oldpath, const char *newpath) {
             if (dest_exists) dir_retarget(nparent, nlast, nlast_n, dest_ino, dest_ft);
             else dir_remove(nparent, nlast, nlast_n, &junk);
             jl_commit();
-            return 0;
+            return -5;
         }
     }
     if (dest_exists) {
         if (is_dir) {
-            u32 phys;
             u32 z;
             if (!inode_read(dest_ino, ino_raw)) {
                 if (oparent != nparent) dir_set_dotdot(old_ino, oparent);
                 dir_add(oparent, olast, olast_n, old_ino, ftype);
                 dir_retarget(nparent, nlast, nlast_n, dest_ino, dest_ft);
                 jl_commit();
-                return 0;
+                return -5;
             }
-            phys = rd32(ino_raw + I_BLOCK);
+            inode_free_all_blocks(ino_raw);
             for (z = 0; z < 128; z++) ino_raw[z] = 0;
             if (!inode_write(dest_ino, ino_raw)) {
                 if (oparent != nparent) dir_set_dotdot(old_ino, oparent);
                 dir_add(oparent, olast, olast_n, old_ino, ftype);
                 dir_retarget(nparent, nlast, nlast_n, dest_ino, dest_ft);
                 jl_commit();
-                return 0;
+                return -5;
             }
-            if (phys) free_block_bit(phys);
             free_inode_bit(dest_ino);
             /* Drop the extra ".." link from nparent that empty dest held. */
             if (inode_read(nparent, ino_raw)) {
@@ -3078,16 +3125,19 @@ u32 ext2_rename(const char *oldpath, const char *newpath) {
                 }
             }
         } else if (!inode_drop_link(dest_ino)) {
-            u32 junk;
             dir_add(oparent, olast, olast_n, old_ino, ftype);
             dir_retarget(nparent, nlast, nlast_n, dest_ino, dest_ft);
             jl_commit();
-            return 0;
+            return -5;
         }
     }
 
     jl_commit();
-    return 1;
+    return 0;
+}
+
+u32 ext2_rename(const char *oldpath, const char *newpath) {
+    return ext2_rename_err(oldpath, newpath) == 0 ? 1 : 0;
 }
 
 u32 ext2_ftruncate(u32 fh, u64 length) {
@@ -4121,3 +4171,82 @@ void ext2_selftest(void) {
     }
 }
 
+/* Find child directory name matching target_ino inside dir_ino (skips . / ..). */
+static u32 dir_find_name_by_ino(u32 dir_ino, u32 target_ino, char *name_out, u32 cap) {
+    u8 raw[128];
+    u32 size;
+    u32 fblk;
+    if (!inode_read(dir_ino, raw)) return 0;
+    size = rd32(raw + I_SIZE_LO);
+    for (fblk = 0; fblk * sb.block_size < size; fblk++) {
+        u32 phys = inode_get_block(raw, fblk);
+        u32 pos = 0;
+        if (phys == 0) continue;
+        if (!bread(phys, blk_buf)) return 0;
+        while (pos + 8 <= sb.block_size) {
+            u32 ino = rd32(blk_buf + pos);
+            u16 reclen = rd16(blk_buf + pos + 4);
+            u8 namelen = blk_buf[pos + 6];
+            if (reclen < 8 || pos + reclen > sb.block_size) break;
+            if (ino == target_ino && namelen > 0 && pos + 8 + namelen <= sb.block_size) {
+                if (!(namelen == 1 && blk_buf[pos + 8] == '.')
+                    && !(namelen == 2 && blk_buf[pos + 8] == '.'
+                         && blk_buf[pos + 9] == '.')) {
+                    u32 i;
+                    if ((u32)namelen + 1 > cap) return 0;
+                    for (i = 0; i < namelen; i++) {
+                        name_out[i] = (char)blk_buf[pos + 8 + i];
+                    }
+                    name_out[namelen] = 0;
+                    return 1;
+                }
+            }
+            pos += reclen;
+        }
+    }
+    return 0;
+}
+
+/* Reconstruct canonical /mnt/... path of an open Ext2 directory handle. */
+u32 ext2_dir_path(u32 fh, char *out, u32 cap) {
+    u32 s;
+    u32 chain[32];
+    u32 depth = 0;
+    u32 cur;
+    u32 n = 0;
+    u32 k;
+    const char *pfx = "/mnt";
+    if (!sb.mounted || !ext2_fh_is(fh) || out == 0 || cap < 6) return 0;
+    s = fh_slot(fh);
+    if (s >= MAX_OPEN || !opens[s].used) return 0;
+    if ((opens[s].mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return 0;
+    cur = opens[s].ino;
+    while (cur != EXT2_ROOT_INO) {
+        u32 p;
+        if (depth >= 32 || cur == 0) return 0;
+        chain[depth++] = cur;
+        if (!dir_find(cur, "..", 2, &p)) return 0;
+        if (p == 0 || p == cur) return 0;
+        cur = p;
+    }
+    for (k = 0; pfx[k] != 0; k++) {
+        if (n + 1 >= cap) return 0;
+        out[n++] = pfx[k];
+    }
+    cur = EXT2_ROOT_INO;
+    for (k = depth; k > 0; k--) {
+        u32 child = chain[k - 1];
+        char nm[NAME_MAX + 1];
+        u32 i;
+        if (!dir_find_name_by_ino(cur, child, nm, NAME_MAX + 1)) return 0;
+        if (n + 1 >= cap) return 0;
+        out[n++] = '/';
+        for (i = 0; nm[i] != 0; i++) {
+            if (n + 1 >= cap) return 0;
+            out[n++] = nm[i];
+        }
+        cur = child;
+    }
+    out[n] = 0;
+    return 1;
+}

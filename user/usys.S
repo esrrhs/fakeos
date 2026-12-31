@@ -3,15 +3,15 @@
     .globl atomic_cmpxchg, atomic_xchg, u_accept, u_arch_prctl, u_bind, u_brk, u_chdir, u_chmod
     .globl u_chown, u_clock_gettime, u_clone, u_close, u_connect, u_dup2, u_epoll_create1
     .globl u_epoll_ctl, u_epoll_wait, u_eventfd2, u_execve, u_exit, u_fcntl, u_getrandom, u_gettimeofday
-    .globl u_fork, u_fstat, u_fsync, u_ftruncate, u_futex, u_getcwd, u_getdents, u_getegid
+    .globl u_fdatasync, u_fork, u_fstat, u_fsync, u_ftruncate, u_futex, u_getcwd, u_getdents, u_getegid
     .globl u_geteuid, u_getgid, u_getgroups, u_getpeername, u_getpgid, u_getpid, u_getppid, u_getsid
     .globl u_getsockname, u_getsockopt, u_gettid, u_getuid, u_ioctl, u_kill, u_link, u_listen
-    .globl u_lseek, u_lstat, u_mkdir, u_mmap, u_mprotect, u_munmap, u_nanosleep, u_newfstatat
-    .globl u_nice, u_open, u_ping, u_pipe, u_poll, u_read, u_readlink, u_recvfrom
-    .globl u_rename, u_rmdir, u_rt_sigaction, u_rt_sigreturn, u_select, u_sendto, u_set_tid_address, u_setgid
+    .globl u_lseek, u_lstat, u_mkdir, u_mkdirat, u_mmap, u_mprotect, u_munmap, u_nanosleep, u_newfstatat
+    .globl u_nice, u_open, u_openat, u_ping, u_pipe, u_poll, u_read, u_readlink, u_recvfrom
+    .globl u_rename, u_renameat, u_rmdir, u_rt_sigaction, u_rt_sigreturn, u_select, u_sendto, u_set_tid_address, u_setgid
     .globl u_setgroups, u_setpgid, u_setregid, u_setreuid, u_setsid, u_setsockopt, u_setuid, u_shutdown
     .globl u_sig_restorer, u_socket, u_stat, u_statfs, u_symlink, u_sync, u_tcgetpgrp, u_tcsetpgrp, u_tty_setfg
-    .globl u_umask, u_uname, u_unlink, u_utimensat, u_wait4, u_write, u_yield
+    .globl u_umask, u_uname, u_unlink, u_unlinkat, u_utimensat, u_wait4, u_write, u_yield
 
     .macro USYSC1 name nr
     .globl \name
@@ -85,6 +85,9 @@
     USYSC1 u_pipe, 22
     USYSC1 u_sync, 162
     USYSC1 u_fsync, 74
+    USYSC1 u_fdatasync, 75
+    USYSC1 u_mkdirat, 258
+    USYSC1 u_unlinkat, 263
     USYSC1 u_ping, 500
     USYSC1 u_socket, 41
     USYSC1 u_bind, 49
@@ -192,9 +195,21 @@ u_rt_sigreturn:
     syscall
     ret
 
+u_openat:
+    mov %rcx, %r10
+    mov $257, %eax
+    syscall
+    ret
+
 u_newfstatat:
     mov %rcx, %r10
     mov $262, %eax
+    syscall
+    ret
+
+u_renameat:
+    mov %rcx, %r10
+    mov $264, %eax
     syscall
     ret
 

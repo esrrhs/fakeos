@@ -39,6 +39,11 @@ global u_rmdir
 global u_pipe
 global u_sync
 global u_fsync
+global u_fdatasync
+global u_openat
+global u_mkdirat
+global u_unlinkat
+global u_renameat
 global u_ping
 global u_socket
 global u_bind
@@ -255,6 +260,23 @@ USYSC1 u_sync, 162
 
 ; long u_fsync(long fd)
 USYSC1 u_fsync, 74
+USYSC1 u_fdatasync, 75
+USYSC1 u_mkdirat, 258
+USYSC1 u_unlinkat, 263
+
+align 16
+u_openat:
+    mov     r10, rcx
+    mov     eax, 257
+    syscall
+    ret
+
+align 16
+u_renameat:
+    mov     r10, rcx
+    mov     eax, 264
+    syscall
+    ret
 
 ; long u_ping(unsigned int ip_host_order)
 USYSC1 u_ping, 500

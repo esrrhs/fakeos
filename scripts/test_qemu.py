@@ -303,8 +303,17 @@ def run_checks(disk):
                 dumped += extra
 
     # 4. Release pid 1 (code 7) -> monitor SUCCESS banner.
+    # Background kernel self-tests may still be running after a long transfer.
+    # Keep the original drain, then wait boundedly for the complete banner.
     vm.send("exit 7")
     tail = vm.read_available(3.0)
+    success_end = "futex online!\r\n"
+    if not any(success_end in part for part in (boot, session, bootstrap, tail)):
+        deadline = time.time() + 300.0
+        while success_end not in tail and time.time() < deadline:
+            tail += vm.read_available(min(2.0, max(0.1, deadline - time.time())))
+            if "[PANIC]" in tail or "[EXCEPTION]" in tail or vm.proc.poll() is not None:
+                break
     vm.close()
 
     stdout = boot + session + bootstrap + dumped + tail

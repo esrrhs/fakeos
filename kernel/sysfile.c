@@ -372,15 +372,84 @@ u32 copy_user_path(char *dst, u64 upath) {
     return copy_user_path_follow(dst, upath, 0);
 }
 
-u64 sys_open(u64 upath, u64 flags, u64 mode) {
-    char path[PATH_KMAX];
+/* Resolve a *at(dfd, upath) pathname into a canonical absolute path.
+ * Absolute paths ignore dfd; AT_FDCWD (-100) uses process cwd; otherwise dfd
+ * must be an open directory fd (returns -EBADF / -ENOTDIR on mismatch). */
+static u32 resolve_at_path(u64 dfd, u64 upath, u32 follow, char *dst, i64 *err_out) {
+    char raw[PATH_KMAX];
+    char base[PATH_KMAX];
+    char absolute[PATH_KMAX];
+    u32 fh;
+    if (err_out) *err_out = -2; /* -ENOENT default */
+    if (!copy_user_cstring(raw, upath, PATH_KMAX - 1)) {
+        if (err_out) *err_out = -14; /* -EFAULT */
+        return 0;
+    }
+    if (raw[0] == 0) {
+        if (err_out) *err_out = -2; /* -ENOENT */
+        return 0;
+    }
+    if (raw[0] == '/') {
+        if (!path_physical(raw, dst, PATH_KMAX, follow)) {
+            if (err_out) *err_out = -2;
+            return 0;
+        }
+        return 1;
+    }
+    if ((u32)dfd == 0xFFFFFF9Cu) { /* AT_FDCWD (-100) */
+        if (!path_join_raw(sched_cwd(), raw, absolute, PATH_KMAX)
+            || !path_physical(absolute, dst, PATH_KMAX, follow)) {
+            if (err_out) *err_out = -2;
+            return 0;
+        }
+        return 1;
+    }
+    if (dfd >= 64) {
+        if (err_out) *err_out = -9; /* -EBADF */
+        return 0;
+    }
+    fh = sched_fd_get((u32)dfd);
+    if (fh == FD_BAD) {
+        if (err_out) *err_out = -9; /* -EBADF */
+        return 0;
+    }
+    if (pipe_fh_is(fh) || sock_fh_is(fh) || eventfd_fh_is(fh) || epoll_fh_is(fh)
+        || input_fh_is(fh) || drivers.fb_fh_is(fh) || shm_fh_is(fh)
+        || urandom_fh_is(fh)) {
+        if (err_out) *err_out = -20; /* -ENOTDIR */
+        return 0;
+    }
+    if (fs.ext2_fh_is(fh)) {
+        if (!fs.ext2_file_is_dir(fh)) {
+            if (err_out) *err_out = -20; /* -ENOTDIR */
+            return 0;
+        }
+        if (!fs.ext2_dir_path(fh, base, PATH_KMAX)) {
+            if (err_out) *err_out = -2;
+            return 0;
+        }
+    } else {
+        if (!fs.fs_file_is_dir(fh)) {
+            if (err_out) *err_out = -20; /* -ENOTDIR */
+            return 0;
+        }
+        if (!fs.fs_dir_path(fh, base, PATH_KMAX)) {
+            if (err_out) *err_out = -2;
+            return 0;
+        }
+    }
+    if (!path_join_raw(base, raw, absolute, PATH_KMAX)
+        || !path_physical(absolute, dst, PATH_KMAX, follow)) {
+        if (err_out) *err_out = -2;
+        return 0;
+    }
+    return 1;
+}
+
+static u64 do_open_path(const char *path, u64 flags, u64 mode) {
     u32 fh;
     u32 fd;
     u32 cmode = (u32)mode;
-    if (!copy_user_path_follow(path, upath,
-            (flags & 0xC0) == 0xC0 ? 0 : ((flags & 0x20000) ? 2 : 1))) {
-        return (u64)(-1);
-    }
     if (flags & 0x20000) {
         char target[PATH_KMAX];
         if (k_readlink(path, target, PATH_KMAX - 1) != (u64)(-1)) return (u64)(-40);
@@ -423,6 +492,25 @@ u64 sys_open(u64 upath, u64 flags, u64 mode) {
     }
     sched_fd_set(fd, fh);
     return (u64)fd;
+}
+
+u64 sys_open(u64 upath, u64 flags, u64 mode) {
+    char path[PATH_KMAX];
+    if (!copy_user_path_follow(path, upath,
+            (flags & 0xC0) == 0xC0 ? 0 : ((flags & 0x20000) ? 2 : 1))) {
+        return (u64)(-1);
+    }
+    return do_open_path(path, flags, mode);
+}
+
+u64 sys_openat(u64 dfd, u64 upath, u64 flags, u64 mode) {
+    char path[PATH_KMAX];
+    i64 err = -2;
+    u32 follow = (flags & 0xC0) == 0xC0 ? 0 : ((flags & 0x20000) ? 2 : 1);
+    if (!resolve_at_path(dfd, upath, follow, path, &err)) {
+        return (u64)err;
+    }
+    return do_open_path(path, flags, mode);
 }
 
 u64 sys_close(u64 fd) {
@@ -883,22 +971,14 @@ u64 sys_ftruncate(u64 fd, u64 length) {
     return fs.fs_ftruncate_h(fh, length) ? 0 : (u64)(-1);
 }
 
-u64 sys_mkdir(u64 upath) {
-    char path[PATH_KMAX];
-    if (!copy_user_path(path, upath)) {
-        return (u64)(-1);
-    }
+static u64 do_mkdir_path(const char *path, u32 mode) {
     if (fs.ext2_is_mnt_path(path)) {
-        return fs.ext2_mounted() && fs.ext2_mkdir(path) ? 0 : (u64)(-1);
+        return fs.ext2_mounted() && fs.ext2_mkdir_mode(path, mode) ? 0 : (u64)(-1);
     }
-    return fs.fs_mkdir(path) != 0 ? 0 : (u64)(-1);
+    return fs.fs_mkdir_mode(path, mode) != 0 ? 0 : (u64)(-1);
 }
 
-u64 sys_unlink(u64 upath) {
-    char path[PATH_KMAX];
-    if (!copy_user_path(path, upath)) {
-        return (u64)(-1);
-    }
+static u64 do_unlink_path(const char *path) {
     if (shm_is_path(path)) {
         return shm_unlink(path) ? 0 : (u64)(-1);
     }
@@ -908,23 +988,86 @@ u64 sys_unlink(u64 upath) {
     return fs.fs_unlink(path) ? 0 : (u64)(-1);
 }
 
+static u64 do_rmdir_path(const char *path) {
+    if (fs.ext2_is_mnt_path(path)) {
+        return fs.ext2_mounted() && fs.ext2_rmdir(path) ? 0 : (u64)(-1);
+    }
+    return fs.fs_rmdir(path) ? 0 : (u64)(-1);
+}
+
+static u64 do_rename_paths(const char *oldp, const char *newp) {
+    u32 o_ext2 = fs.ext2_is_mnt_path(oldp);
+    u32 n_ext2 = fs.ext2_is_mnt_path(newp);
+    if (o_ext2 != n_ext2) {
+        return (u64)(-18);             /* -EXDEV */
+    }
+    if (o_ext2) {
+        if (!fs.ext2_mounted()) return (u64)(-2);
+        return (u64)fs.ext2_rename_err(oldp, newp);
+    }
+    return (u64)fs.fs_rename_err(oldp, newp);
+}
+
+u64 sys_mkdir(u64 upath) {
+    char path[PATH_KMAX];
+    if (!copy_user_path(path, upath)) {
+        return (u64)(-1);
+    }
+    return do_mkdir_path(path, 0x1FF);
+}
+
+u64 sys_mkdirat(u64 dfd, u64 upath, u64 mode) {
+    char path[PATH_KMAX];
+    i64 err = -2;
+    if (!resolve_at_path(dfd, upath, 0, path, &err)) {
+        return (u64)err;
+    }
+    return do_mkdir_path(path, (u32)mode);
+}
+
+u64 sys_unlink(u64 upath) {
+    char path[PATH_KMAX];
+    if (!copy_user_path(path, upath)) {
+        return (u64)(-1);
+    }
+    return do_unlink_path(path);
+}
+
+u64 sys_unlinkat(u64 dfd, u64 upath, u64 flags) {
+    char path[PATH_KMAX];
+    i64 err = -2;
+    if ((flags & ~(u64)0x200) != 0) {
+        return (u64)(-22); /* -EINVAL */
+    }
+    if (!resolve_at_path(dfd, upath, 0, path, &err)) {
+        return (u64)err;
+    }
+    if ((flags & 0x200) != 0) { /* AT_REMOVEDIR */
+        return do_rmdir_path(path);
+    }
+    return do_unlink_path(path);
+}
+
 u64 sys_rename(u64 uold, u64 unew) {
     char oldp[PATH_KMAX];
     char newp[PATH_KMAX];
-    u32 o_ext2;
-    u32 n_ext2;
     if (!copy_user_path(oldp, uold) || !copy_user_path(newp, unew)) {
-        return (u64)(-1);
+        return (u64)(-2);
     }
-    o_ext2 = fs.ext2_is_mnt_path(oldp);
-    n_ext2 = fs.ext2_is_mnt_path(newp);
-    if (o_ext2 != n_ext2) {
-        return (u64)(-1);              /* EXDEV: no cross-fs rename yet */
+    return do_rename_paths(oldp, newp);
+}
+
+u64 sys_renameat(u64 olddfd, u64 uold, u64 newdfd, u64 unew) {
+    char oldp[PATH_KMAX];
+    char newp[PATH_KMAX];
+    i64 err = -2;
+    if (!resolve_at_path(olddfd, uold, 0, oldp, &err)) {
+        return (u64)err;
     }
-    if (o_ext2) {
-        return fs.ext2_mounted() && fs.ext2_rename(oldp, newp) ? 0 : (u64)(-1);
+    if (!resolve_at_path(newdfd, unew, 0, newp, &err)) {
+        return (u64)err;
     }
-    return fs.fs_rename(oldp, newp) ? 0 : (u64)(-1);
+    return do_rename_paths(oldp, newp);
 }
 
 u64 sys_rmdir(u64 upath) {
@@ -932,10 +1075,7 @@ u64 sys_rmdir(u64 upath) {
     if (!copy_user_path(path, upath)) {
         return (u64)(-1);
     }
-    if (fs.ext2_is_mnt_path(path)) {
-        return fs.ext2_mounted() && fs.ext2_rmdir(path) ? 0 : (u64)(-1);
-    }
-    return fs.fs_rmdir(path) ? 0 : (u64)(-1);
+    return do_rmdir_path(path);
 }
 
 u64 sys_chdir(u64 upath) {
@@ -1152,7 +1292,7 @@ static u32 kstat_from_fh(u32 fh, char *k) {
             return 0;
         }
         fs.ext2_owner_mtime(ino, &uid, &gid, &mtime);
-        kstat_fill(k, (u64)ino, mode, size, 0, nlink ? nlink : 1, uid, gid, mtime);
+        kstat_fill(k, (u64)ino, mode, size, 0, nlink, uid, gid, mtime);
         kstat_put_u64(k, 0, 2); /* Ext2 is distinct from Ramfs inode numbers. */
         return 1;
     }
@@ -1252,76 +1392,25 @@ u64 sys_newfstatat(u64 dfd, u64 upath, u64 ustat, u64 flags) {
     char rel[PATH_KMAX];
     char path[PATH_KMAX];
     char k[STAT_SIZE];
-    u32 fh;
-    u32 ino;
-    u32 mode;
-    u64 size;
-    u32 rdev;
-    u32 nlink;
+    i64 err = -2;
     u32 follow = ((flags & (u64)AT_SYMLINK_NOFOLLOW) == 0) ? 1 : 0;
 
     if ((flags & (u64)AT_EMPTY_PATH) != 0) {
-        /* May have empty path: fstat(dfd). */
         if (!copy_user_cstring(rel, upath, PATH_KMAX - 1)) {
-            return (u64)(-1);
+            return (u64)(-14);
         }
         if (rel[0] == 0) {
             return sys_fstat(dfd, ustat);
         }
     }
 
-    if ((u32)dfd == AT_FDCWD_U) {
-        if (follow) {
-            return sys_stat(upath, ustat);
-        }
-        return sys_lstat(upath, ustat);
+    if (!resolve_at_path(dfd, upath, follow ? 1 : 2, path, &err)) {
+        return (u64)err;
     }
-
-    if (!copy_user_cstring(rel, upath, PATH_KMAX - 1)) {
-        return (u64)(-1);
+    if (!kstat_from_path_flags(path, k, follow)) {
+        return (u64)(-2);
     }
-    if (rel[0] == '/') {
-        /* Absolute path ignores dfd. */
-        if (!path_join_raw("/", rel, path, PATH_KMAX)) {
-            return (u64)(-1);
-        }
-        if (!kstat_from_path_flags(path, k, follow)) {
-            return (u64)(-1);
-        }
-        return copy_kstat_to_user(ustat, k) ? 0 : (u64)(-1);
-    }
-
-    fh = sched_fd_get((u32)dfd);
-    if (fh == FD_BAD || pipe_fh_is(fh) || sock_fh_is(fh)) {
-        return (u64)(-1);
-    }
-    if (fs.ext2_fh_is(fh)) {
-        u32 uid = 0;
-        u32 gid = 0;
-        u32 mtime = 0;
-        if (!fs.ext2_stat_at_flags(fh, rel, &ino, &mode, &size, &nlink, follow)) {
-            return (u64)(-1);
-        }
-        fs.ext2_owner_mtime(ino, &uid, &gid, &mtime);
-        kstat_fill(k, (u64)ino, mode, size, 0, nlink ? nlink : 1, uid, gid, mtime);
-        kstat_put_u64(k, 0, 2); /* Ext2 is distinct from Ramfs inode numbers. */
-        return copy_kstat_to_user(ustat, k) ? 0 : (u64)(-1);
-    }
-    if (!fs.fs_file_is_dir(fh)) {
-        return (u64)(-1);
-    }
-    {
-        u32 uid = 0;
-        u32 gid = 0;
-        u32 mtime = 0;
-        ino = fs.fs_lookup_at_flags(fs.fs_file_ino(fh), rel, follow);
-        if (ino == 0 || !fs.fs_stat_ino(ino, &mode, &size, &rdev, &nlink)) {
-            return (u64)(-1);
-        }
-        fs.fs_owner_mtime(ino, &uid, &gid, &mtime);
-        kstat_fill(k, (u64)ino, mode, size, (u64)rdev, nlink, uid, gid, mtime);
-        return copy_kstat_to_user(ustat, k) ? 0 : (u64)(-1);
-    }
+    return copy_kstat_to_user(ustat, k) ? 0 : (u64)(-14);
 }
 
 u64 sys_link(u64 uold, u64 unew) {
@@ -1409,9 +1498,9 @@ u64 sys_sync(void) {
  * Not a per-inode journal commit — pairs with journal-lite ordered markers. */
 u64 sys_fsync(u64 fd) {
     u32 fh;
-    if (fd >= 16) return (u64)(-1);
+    if (fd >= 64) return (u64)(-9); /* -EBADF */
     fh = sched_fd_get((u32)fd);
-    if (fh == FD_BAD || fh == 0xFFFFFFFF) return (u64)(-1);
+    if (fh == FD_BAD || fh == 0xFFFFFFFF) return (u64)(-9);
     if (fs.ext2_mounted() && fs.ext2_fh_is(fh)) {
         fs.ext2_sync();
     }

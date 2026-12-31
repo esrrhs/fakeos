@@ -313,12 +313,25 @@ static volatile u64 g_tg_done;
  * the deadline on the first page of a 16 KiB-aligned region so the low two
  * page-index bits differ, independent of physical stack placement. This
  * changes neither the hot loop nor any deadline/ratio/progress assertion. */
-static volatile u64 g_tg_deadline __attribute__((aligned(16384)));
+/* 4-page pool guarantees a page with (va & 0x3000) == 0 even when fakecc
+ * links .bss at 4 KiB alignment instead of honoring aligned(16384). */
+static volatile u64 g_tg_deadline_pool[4 * 512] __attribute__((aligned(16384)));
 static volatile u32 g_tg_start;
+
+static volatile u64 *tg_deadline_slot(void) {
+    u32 i;
+    for (i = 0; i < 4; i++) {
+        u64 va = (u64)(&g_tg_deadline_pool[i * 512]);
+        if ((va & 0x3000ULL) == 0) {
+            return &g_tg_deadline_pool[i * 512];
+        }
+    }
+    return &g_tg_deadline_pool[0];
+}
 
 static void tg_start_window(u64 ticks) {
     arch.cpu_cli();
-    g_tg_deadline = sched_tick_count() + ticks;
+    *tg_deadline_slot() = sched_tick_count() + ticks;
     g_tg_start = 1;
     sched_wakeup((u64)&g_tg_start);
     arch.cpu_sti();
@@ -332,12 +345,13 @@ static void tg_abort_workers(void) {
 
 static void tg_spinner(u64 id) {
     u64 n = 0;
+    volatile u64 *dl = tg_deadline_slot();
     /* Creation publishes a runnable thread before the creator can attach
      * its group. Park (do not busy-yield) until setup has fully completed. */
     arch.cpu_cli();
     while (!g_tg_start) sched_sleep_cli((u64)&g_tg_start);
     arch.cpu_sti();
-    while (sched_tick_count() < g_tg_deadline) {
+    while (sched_tick_count() < *dl) {
         n++;
     }
     g_tg_counts[id] = n;
@@ -355,7 +369,7 @@ static int test_tg_shares(void) {
     g_tg_done = 0;
     g_tg_counts[0] = 0;
     g_tg_counts[1] = 0;
-    g_tg_deadline = 0;
+    *tg_deadline_slot() = 0;
     g_tg_start = 0;
 
     tga = sched_tg_create(2048);
@@ -431,7 +445,7 @@ static int test_tg_aggregate(void) {
     g_tg_counts[0] = 0;
     g_tg_counts[1] = 0;
     g_tg_counts[2] = 0;
-    g_tg_deadline = 0;
+    *tg_deadline_slot() = 0;
     g_tg_start = 0;
 
     tga = sched_tg_create(1024);
@@ -509,7 +523,7 @@ static int test_tg_nested_shares(void) {
     g_tg_done = 0;
     g_tg_counts[0] = 0;
     g_tg_counts[1] = 0;
-    g_tg_deadline = 0;
+    *tg_deadline_slot() = 0;
     g_tg_start = 0;
 
     mid_a = sched_tg_create(2048);
@@ -599,7 +613,7 @@ static int test_tg_nested_aggregate(void) {
     g_tg_counts[0] = 0;
     g_tg_counts[1] = 0;
     g_tg_counts[2] = 0;
-    g_tg_deadline = 0;
+    *tg_deadline_slot() = 0;
     g_tg_start = 0;
 
     mid_a = sched_tg_create(1024);

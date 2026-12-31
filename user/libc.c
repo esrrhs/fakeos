@@ -846,8 +846,13 @@ int WSTOPSIG(long st) { return (int)((st >> 8) & 0xff); }
 int WIFSIGNALED(long st) { return ((st & 0x7f) != 0) && ((st & 0x7f) != 0x7f); }
 
 extern long u_fsync(long fd);
+extern long u_fdatasync(long fd);
 int fsync(int fd) {
     long r = u_fsync((long)fd);
+    return r < 0 ? -1 : 0;
+}
+int fdatasync(int fd) {
+    long r = u_fdatasync((long)fd);
     return r < 0 ? -1 : 0;
 }
 
@@ -1007,8 +1012,13 @@ int shm_unlink(const char *name) {
 }
 
 
-/* ---- rename(2) ----------------------------------------------------------- */
+/* ---- rename(2) & *at(2) dirfd family ------------------------------------ */
 extern long u_rename(const char *oldpath, const char *newpath);
+extern long u_openat(long dfd, const char *pathname, long flags, long mode);
+extern long u_mkdirat(long dfd, const char *pathname, long mode);
+extern long u_unlinkat(long dfd, const char *pathname, long flags);
+extern long u_renameat(long olddfd, const char *oldpath, long newdfd, const char *newpath);
+extern long u_newfstatat(long dfd, const char *pathname, void *statbuf, long flags);
 
 int rename(const char *oldpath, const char *newpath) {
     long r;
@@ -1016,6 +1026,41 @@ int rename(const char *oldpath, const char *newpath) {
         return -1;
     }
     r = u_rename(oldpath, newpath);
+    return (int)r;
+}
+
+int openat(int dirfd, const char *pathname, int flags, unsigned int mode) {
+    long r;
+    if (pathname == 0) return -1;
+    r = u_openat((long)dirfd, pathname, (long)flags, (long)mode);
+    return (int)r;
+}
+
+int mkdirat(int dirfd, const char *pathname, unsigned int mode) {
+    long r;
+    if (pathname == 0) return -1;
+    r = u_mkdirat((long)dirfd, pathname, (long)mode);
+    return (int)r;
+}
+
+int unlinkat(int dirfd, const char *pathname, int flags) {
+    long r;
+    if (pathname == 0) return -1;
+    r = u_unlinkat((long)dirfd, pathname, (long)flags);
+    return (int)r;
+}
+
+int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
+    long r;
+    if (oldpath == 0 || newpath == 0) return -1;
+    r = u_renameat((long)olddirfd, oldpath, (long)newdirfd, newpath);
+    return (int)r;
+}
+
+int fstatat(int dirfd, const char *pathname, void *statbuf, int flags) {
+    long r;
+    if (pathname == 0 || statbuf == 0) return -1;
+    r = u_newfstatat((long)dirfd, pathname, statbuf, (long)flags);
     return (int)r;
 }
 
