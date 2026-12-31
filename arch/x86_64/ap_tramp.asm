@@ -9,6 +9,7 @@
 ORG 0x8000
 
 BITS 16
+tramp_start:
 cli
 cld
 xor     ax, ax
@@ -33,7 +34,7 @@ pm32:
     mov     fs, ax
     mov     gs, ax
 
-    ; CR4.PAE + SSE (OSFXSR|OSXMMEXCPT) — ISR saves XMM
+    ; CR4.PAE + SSE (OSFXSR|OSXMMEXCPT) -- ISR saves XMM
     mov     eax, cr4
     or      eax, (1 << 5) | (1 << 9) | (1 << 10)
     mov     cr4, eax
@@ -86,7 +87,8 @@ tramp_gdtr:
     dd tramp_gdt
 
 ; BSP-written fields at fixed file offsets 0xC8.. (smp.c OFF_*)
-times (0xC8 - ($ - $$)) db 0
+tramp_pad_start:
+times (0xC8 - (tramp_pad_start - tramp_start)) db 0
 tramp_cr3:      dq 0
 tramp_stack:    dq 0
 tramp_entry:    dq 0

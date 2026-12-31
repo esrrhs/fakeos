@@ -19,7 +19,7 @@ jobs:
       # compilers produced different bytes for the same source: 41 of 43
       # modules failed the byte-identical comparison, and the O0 codegen
       # defect made the fork-limit probe hang on SMP1.
-      FAKECC_REV: 42439c8f60c27872bfa191cfa9dd91c135034fae
+      FAKECC_REV: 88607bb7e50bd2ce0940e723e3fc93b6b730c842
       FAKECC_SRC: /tmp/fakecc
       FCC: /usr/local/bin/fakecc
 

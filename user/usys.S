@@ -246,10 +246,10 @@ atomic_xchg:
     xchg %eax, (%rdi)
     ret
 
-/* lock cmpxchg %edx, (%rdi) — fakecc has no lock/cmpxchg mnemonic yet */
+/* lock cmpxchgl %edx, (%rdi) */
 atomic_cmpxchg:
     mov %esi, %eax
-    .byte 0xF0, 0x0F, 0xB1, 0x17
+    lock cmpxchgl %edx, (%rdi)
     ret
 
 

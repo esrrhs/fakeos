@@ -1,8 +1,5 @@
 ;/* fakeos / flrt - Freestanding setjmp/longjmp and SMP atomic primitives
  * (Gas AT&T subset for fakecc).
- *
- * fakecc's .S assembler silently drops the `lock` prefix on `cmpxchg`, so
- * SMP compare-and-swap and fetch-add are encoded with verified machine bytes.
  */
     .text
     .globl fl_setjmp, fl_longjmp
@@ -61,25 +58,22 @@ fl_atomic_xchg64:
 /* u32 fl_atomic_cmpxchg32(u32 *ptr, u32 expected, u32 desired) -> old *ptr */
 fl_atomic_cmpxchg32:
     mov %esi, %eax
-    /* lock cmpxchgl %edx, (%rdi) */
-    .byte 0xf0, 0x0f, 0xb1, 0x17
+    lock cmpxchgl %edx, (%rdi)
     ret
 
 /* u64 fl_atomic_cmpxchg64(u64 *ptr, u64 expected, u64 desired) -> old *ptr */
 fl_atomic_cmpxchg64:
     mov %rsi, %rax
-    /* lock cmpxchgq %rdx, (%rdi) */
-    .byte 0xf0, 0x48, 0x0f, 0xb1, 0x17
+    lock cmpxchgq %rdx, (%rdi)
     ret
 
 /* u64 fl_atomic_add64(u64 *ptr, i64 delta) -> old *ptr */
 fl_atomic_add64:
     mov %rsi, %rax
-    /* lock xaddq %rax, (%rdi) */
-    .byte 0xf0, 0x48, 0x0f, 0xc1, 0x07
+    lock xaddq %rax, (%rdi)
     ret
 
 /* void fl_mfence(void) */
 fl_mfence:
-    .byte 0x0f, 0xae, 0xf0
+    mfence
     ret

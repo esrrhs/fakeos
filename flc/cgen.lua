@@ -1074,7 +1074,11 @@ function generate(chunk, sctx, opts)
         elseif tag == "Call" then
             local res = nil
             if e.call_kind == "global_builtin" or e.call_kind == "pkg_builtin" then
-                res = emit_dyn_builtin(blk, fn_node, e.builtin_name, e.args)
+                if e.builtin_name == "hal.fn_ptr" then
+                    res = "flrt.fl_box_int((i64)(u64)&" .. e.fn_ptr_sym .. ")"
+                else
+                    res = emit_dyn_builtin(blk, fn_node, e.builtin_name, e.args)
+                end
             elseif e.call_kind == "extern_fn" then
                 local s = e.extern_sig
                 res = emit_dyn_call_to_sys(blk, fn_node, s.cname, s.ptypes, s.ret_t, e.args)

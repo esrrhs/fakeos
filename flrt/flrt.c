@@ -117,7 +117,7 @@ u64            (*fl_arena_grow_hook)(struct fl_ctx *ctx, u64 min_bytes);
 static const struct {
     u64 hdr;
     u8  nul[8];
-} empty_str_holder = { 9298483204964352000ULL, { 0, 0, 0, 0, 0, 0, 0, 0 } };
+} empty_str_holder = { 0x811C9DC500000000ULL, { 0, 0, 0, 0, 0, 0, 0, 0 } };
 
 /* --------------------------------------------------------------------------
  * Low-level memory & MMIO primitives

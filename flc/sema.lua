@@ -306,13 +306,16 @@ function load_sigs_text(text, reg)
 end
 
 local function check_arity(ctx, line, label, min_a, max_a, got_a)
+    if max_a >= 0 and min_a == max_a then
+        if got_a ~= max_a then
+            serr(ctx, line, "argument count mismatch in call to '" .. label .. "': expected "
+                .. tostring(max_a) .. ", got " .. tostring(got_a))
+        end
+        return
+    end
     if got_a < min_a then
         serr(ctx, line, "too few arguments to '" .. label .. "': expected at least "
             .. tostring(min_a) .. ", got " .. tostring(got_a))
-    end
-    if max_a >= 0 and got_a ~= max_a and min_a == max_a then
-        serr(ctx, line, "argument count mismatch in call to '" .. label .. "': expected "
-            .. tostring(max_a) .. ", got " .. tostring(got_a))
     end
     if max_a >= 0 and got_a > max_a then
         serr(ctx, line, "too many arguments to '" .. label .. "': expected at most "

@@ -228,8 +228,8 @@ isr_common:
     add $16, %rsp
     iretq
 
-    /* .data not .rodata: fakecc currently emits R_X86_64_64 for these
-     * into .rela.data; GNU ld would miss patches if content lived in .rodata. */
+    /* .data not .rodata: fakecc currently emits R_X86_64_64 for these */
+    /* into .rela.data (GNU ld would miss patches if content lived in .rodata). */
     .data
     .align 8
     .globl isr_stub_table
