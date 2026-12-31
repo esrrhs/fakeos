@@ -27,7 +27,7 @@ Linux x86-64 宿主  --master编出-->  fakecc (x86-64)
 | CPU / 内存 | 4 核 / 8 GB，EPYC 模型 |
 | 磁盘 | 由 UTM 向导创建；ISO 与云镜像均已下载并校验（见下） |
 | 客户机用户 | `fakeos`，免密sudo，仅允许 SSH 密钥登录 |
-| 共享目录 | 宿主**整个** `/Users/mingming/project` → 客户机 `/mnt/host-proj` |
+| 共享目录 | 宿主**整个** `~/project` → 客户机 `/mnt/host-proj` |
 
 > **共享范围是整个 `project` 目录**（约 12 GB，20 个项目），不是只共享
 > fakecc 与 fakeos。这台 VM 是通用开发环境，目录里已有的 `divvy`、
@@ -92,7 +92,7 @@ nasm -v && cmake --version
 ```
 
 > 走 ISO 路径时 9p 共享要手动配：在 UTM 设置里把宿主
-> `/Users/mingming/project` 加入共享目录，然后在客户机执行
+> `~/project` 加入共享目录，然后在客户机执行
 > `sudo mkdir -p /mnt/host-proj && mount -t 9p -o trans=virtio,version=9p2000.L share /mnt/host-proj`
 
 ## 通用开发环境，不只服务 fakeos
@@ -166,7 +166,7 @@ FAKECC_SRC=/home/fakeos/fakecc make test
 
 ```bash
 # 生成 ISO（本机无 cloud-localds，用 pycdlib）
-/Users/mingming/.workbuddy/binaries/python/envs/default/bin/python3 \
+~/.workbuddy/binaries/python/envs/default/bin/python3 \
     tools/make_cloudinit_seed.py \
     ~/utm-images/cloudinit/user-data \
     ~/utm-images/cloudinit/seed.iso

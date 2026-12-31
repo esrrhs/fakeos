@@ -2,7 +2,7 @@
 
 Local acceptance, 2026-11-21, macOS arm64 host (darwin 27.0.0), homebrew
 qemu-system-x86_64, kernel built by the staged self-hosted fakecc toolchain
-(hint @ 2c1f4525, seed /Users/mingming/project/fakecc build v0). This is a
+(hint @ 2c1f4525, seed ~/project/fakecc build v0). This is a
 LOCAL result, not a claim that the Linux CI reference-oracle gate ran. The
 x86-64 Linux ELF oracle (scripts/bootstrap_transfer.py prepare_reference_image,
 used by scripts/test_qemu.py:206) cannot execute on this host by design — its

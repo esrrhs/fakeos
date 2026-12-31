@@ -2,7 +2,7 @@
 
 Local acceptance, 2026-11-21, macOS arm64 host, homebrew qemu-system-x86_64,
 kernel built by the staged self-hosted fakecc toolchain (seed
-/Users/mingming/project/fakecc). LOCAL result only — the Linux-CI-only
+~/project/fakecc). LOCAL result only — the Linux-CI-only
 reference-oracle gate (prepare_reference_image host linker execution) cannot
 run on this host; see docs/evidence/native-wait-cancel-20261118/RESULT.md for
 the same deferral reasoning. No commit/push claimed.
