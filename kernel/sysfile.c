@@ -10,6 +10,9 @@ typedef types.uint64_t u64;
 typedef types.int64_t i64;
 typedef types.int32_t s32;
 
+extern u64 console_output_lock(void);
+extern void console_output_unlock(u64 flags);
+
 /* ---------------------------------------------------------------------------
  * File-oriented system calls: open / close / read / write / lseek.
  *
@@ -840,9 +843,13 @@ u64 sys_write_fd(u64 fd, u64 buf, u64 len) {
             return (u64)(-1);
         }
         p = (volatile char *)buf;
-        for (i = 0; i < len; i++) {
-            drivers.uart_putc(p[i]);
-            drivers.vga_ansi_putc(p[i]);
+        {
+            u64 console_flags = console_output_lock();
+            for (i = 0; i < len; i++) {
+                drivers.uart_putc(p[i]);
+                drivers.vga_ansi_putc(p[i]);
+            }
+            console_output_unlock(console_flags);
         }
         return len;
     }

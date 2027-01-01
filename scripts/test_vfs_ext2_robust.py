@@ -6,6 +6,20 @@
 4. Ext2 cold-reboot persistence + on-disk superblock/BGDT/bitmap/orphan consistency check
 """
 import argparse, json, struct, subprocess, tempfile
+
+import sys
+
+
+def dump_serial_tail(out, label):
+    """Print the last 80 serial lines to stderr after an assertion failure."""
+    text = out or ""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    tail = lines[-80:]
+    print(f"----- {label}: serial tail ({len(tail)} of {len(lines)} lines) -----", file=sys.stderr, flush=True)
+    for line in tail:
+        print(line, file=sys.stderr, flush=True)
+    print(f"----- end {label} serial tail -----", file=sys.stderr, flush=True)
+
 from pathlib import Path
 from test_qemu import VM
 
@@ -87,6 +101,15 @@ def verify_ext2_image(disk_path):
 
 
 def run_boot(cpus, disk, cmd, marker, log_path):
+    captured = {"out": ""}
+    try:
+        return _run_boot(cpus, disk, cmd, marker, log_path, captured)
+    except AssertionError:
+        dump_serial_tail(captured["out"], f"SMP{cpus} {cmd}")
+        raise
+
+
+def _run_boot(cpus, disk, cmd, marker, log_path, captured):
     vm = VM('build/fakeos.elf', mem='256M',
             extra_args=[
                 '-smp', str(cpus),
@@ -107,12 +130,13 @@ def run_boot(cpus, disk, cmd, marker, log_path):
         assert got_login, 'login prompt never appeared'
         vm.send('root')
         out += vm.wait_for('Welcome root', 60)
-        vm.send(f'{cmd}; echo __VFS_RC=$?; sync; echo __VFS_DONE__')
+        vm.send(f"{cmd}; echo __VFS_RC=$?; sync; printf '\\n__VFS_%s__\\n' DONE")
         out += vm.wait_for('\n__VFS_DONE__', 180, failure_markers=('[PANIC]', '[EXCEPTION]'))
     finally:
         out += vm.read_available(2.0)
         vm.close()
         log_path.write_text(out)
+        captured["out"] = out
     assert '__VFS_RC=0' in out, f'{cmd} failed on SMP{cpus}'
     assert marker in out, f'missing marker {marker!r} on SMP{cpus}'
     assert '[VFS-EXT2][FAIL]' not in out, f'unexpected [VFS-EXT2][FAIL] on SMP{cpus}'
@@ -124,11 +148,11 @@ def run_cpu(cpus, evidence_dir):
         subprocess.check_call(['python3', 'tools/mkext2.py', disk, '16'])
         run_boot(cpus, disk, '/bin/init --vfs-ext2-robust',
                  '[VFS-EXT2] PASS all Block 3 boot1 checks',
-                 evidence_dir / f'smp{cpus}.boot1.log')
+                 evidence_dir / f'smp{cpus}.boot1.serial.log')
         fsck1 = verify_ext2_image(disk)
         run_boot(cpus, disk, '/bin/init --vfs-ext2-verify',
                  '[VFS-EXT2] PASS all Block 3 reboot persistence checks',
-                 evidence_dir / f'smp{cpus}.boot2.log')
+                 evidence_dir / f'smp{cpus}.boot2.serial.log')
         fsck2 = verify_ext2_image(disk)
         return {'cpus': cpus, 'boot1_fsck': fsck1, 'boot2_fsck': fsck2, 'pass': True}
 

@@ -130,3 +130,17 @@ void kprintf(const char *fmt, ...) {
     spin_unlock(&kprintf_lock);
     cpu_irq_restore(flags);
 }
+
+/* Serialize a whole user/tty console write against kprintf messages.
+ * uart_putc itself is byte-oriented and unlocked, so a kernel log can
+ * otherwise land inside a user line and split status markers. */
+u64 console_output_lock(void) {
+    u64 flags = cpu_irq_save();
+    spin_lock(&kprintf_lock);
+    return flags;
+}
+
+void console_output_unlock(u64 flags) {
+    spin_unlock(&kprintf_lock);
+    cpu_irq_restore(flags);
+}

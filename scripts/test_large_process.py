@@ -9,6 +9,20 @@ Verifies on SMP2 and SMP1:
 6. 8-round large-process churn with /proc/meminfo MemFree conservation
 """
 import argparse, json
+
+import sys
+
+
+def dump_serial_tail(out, label):
+    """Print the last 80 serial lines to stderr after an assertion failure."""
+    text = out or ""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    tail = lines[-80:]
+    print(f"----- {label}: serial tail ({len(tail)} of {len(lines)} lines) -----", file=sys.stderr, flush=True)
+    for line in tail:
+        print(line, file=sys.stderr, flush=True)
+    print(f"----- end {label} serial tail -----", file=sys.stderr, flush=True)
+
 from pathlib import Path
 from test_qemu import VM
 
@@ -25,6 +39,15 @@ REQUIRED_MARKERS = [
 
 
 def run_smp(cpus, log_path=None):
+    captured = {"out": ""}
+    try:
+        return _run_smp(cpus, log_path, captured)
+    except AssertionError:
+        dump_serial_tail(captured["out"], f"SMP{cpus} large-process")
+        raise
+
+
+def _run_smp(cpus, log_path, captured):
     vm = VM("build/fakeos.elf", mem="256M", extra_args=["-smp", str(cpus)])
     out = ""
     try:
@@ -47,6 +70,7 @@ def run_smp(cpus, log_path=None):
     finally:
         out += vm.read_available(1.0)
         vm.close()
+        captured["out"] = out
         if log_path:
             Path(log_path).write_text(out)
     assert "__LP_RC=0" in out, f"SMP{cpus}: /bin/init --large-proc returned non-zero"

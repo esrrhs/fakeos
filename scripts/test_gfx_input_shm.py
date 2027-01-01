@@ -5,11 +5,34 @@
 3. Inter-process shared memory (/dev/shm/<name> MAP_SHARED independent zero-copy + SIGKILL + reclaim)
 """
 import argparse, json, re, tempfile
+
+import sys
+
+
+def dump_serial_tail(out, label):
+    """Print the last 80 serial lines to stderr after an assertion failure."""
+    text = out or ""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    tail = lines[-80:]
+    print(f"----- {label}: serial tail ({len(tail)} of {len(lines)} lines) -----", file=sys.stderr, flush=True)
+    for line in tail:
+        print(line, file=sys.stderr, flush=True)
+    print(f"----- end {label} serial tail -----", file=sys.stderr, flush=True)
+
 from pathlib import Path
 from test_qemu import VM
 
 
 def run_cpu(cpus, evidence_dir):
+    captured = {"out": ""}
+    try:
+        return _run_cpu(cpus, evidence_dir, captured)
+    except AssertionError:
+        dump_serial_tail(captured["out"], f"SMP{cpus} test_gfx_input_shm.py")
+        raise
+
+
+def _run_cpu(cpus, evidence_dir, captured):
     with tempfile.TemporaryDirectory(prefix='gfx-', dir='build') as d:
         # -vga std exposes QEMU Bochs BGA PCI 1234:1111 while staying headless (-display none).
         vm = VM('build/fakeos.elf', mem='256M',
@@ -38,6 +61,7 @@ def run_cpu(cpus, evidence_dir):
             out += vm.read_available(2.0)
             vm.close()
             (evidence_dir / f'smp{cpus}.serial.log').write_text(out)
+        captured["out"] = out
         assert '__GFX_RC=0' in out, f'gfx-input-shm probe failed on SMP{cpus}'
         assert '[GFX] PASS /dev/fb0 Bochs BGA ioctl + mmap pixel readback + teardown' in out
         assert '[INPUT] PASS /dev/input O_NONBLOCK + epoll wakeup + 16B event stream' in out

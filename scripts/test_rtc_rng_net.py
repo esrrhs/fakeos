@@ -5,11 +5,34 @@
 3. TCP multi-connection (8 concurrent) + 144 KiB large-stream + non-blocking epoll + reclaim
 """
 import argparse, json, re, tempfile
+
+import sys
+
+
+def dump_serial_tail(out, label):
+    """Print the last 80 serial lines to stderr after an assertion failure."""
+    text = out or ""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    tail = lines[-80:]
+    print(f"----- {label}: serial tail ({len(tail)} of {len(lines)} lines) -----", file=sys.stderr, flush=True)
+    for line in tail:
+        print(line, file=sys.stderr, flush=True)
+    print(f"----- end {label} serial tail -----", file=sys.stderr, flush=True)
+
 from pathlib import Path
 from test_qemu import VM
 
 
 def run_cpu(cpus, evidence_dir):
+    captured = {"out": ""}
+    try:
+        return _run_cpu(cpus, evidence_dir, captured)
+    except AssertionError:
+        dump_serial_tail(captured["out"], f"SMP{cpus} test_rtc_rng_net.py")
+        raise
+
+
+def _run_cpu(cpus, evidence_dir, captured):
     with tempfile.TemporaryDirectory(prefix='rrn-', dir='build') as d:
         # Attach VirtIO-RNG PCI device + VirtIO-net user-net so both RNG hardware
         # path and full TCP/epoll stack are exercised under SMP.
@@ -44,6 +67,7 @@ def run_cpu(cpus, evidence_dir):
             out += vm.read_available(2.0)
             vm.close()
             (evidence_dir / f'smp{cpus}.serial.log').write_text(out)
+        captured["out"] = out
         assert '__RRN_RC=0' in out, f'rtc-rng-net probe failed on SMP{cpus}'
         assert '[RTC] PASS CLOCK_REALTIME + gettimeofday monotonic UTC wall clock' in out
         assert '[RNG] PASS getrandom + /dev/urandom entropy + epoll + fork + fault checks' in out
