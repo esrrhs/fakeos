@@ -4584,7 +4584,7 @@ void sched_set_cmdline_argv(u32 argc, const char *argbuf) {
     u64 at = 0;
     u32 i;
     for (i = 0; i < argc && at < 127; i++) {
-        const char *s = argbuf + (u64)i * 128;
+        const char *s = argbuf + (u64)i * 256;
         u64 k = 0;
         while (s[k] != 0 && at < 127) {
             tmp[at++] = s[k++];
@@ -4658,7 +4658,7 @@ void sched_set_environ_envp(u32 envc, const char *envbuf) {
     u64 at = 0;
     u32 i;
     for (i = 0; i < envc && at < 255; i++) {
-        const char *s = envbuf + (u64)i * 128;
+        const char *s = envbuf + (u64)i * 256;
         u64 k = 0;
         while (s[k] != 0 && at < 255) {
             tmp[at++] = s[k++];

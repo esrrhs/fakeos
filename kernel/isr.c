@@ -294,6 +294,10 @@ void isr_dispatch(struct trap_frame *f) {
         dump_frame(uname, f);
         kprintf("  [UPROC] pid %u killed: unhandled ring-3 fault vector=%u\n",
                 (u64)sched_current_pid(), v);
+        if (v == 14 && mem.as_current_stack_guard(cr2_read())) {
+            /* fakeos signal termination convention: 128 + SIGSEGV (11). */
+            proc_terminate(128 + 11);
+        }
         proc_terminate(0xFFFFFFFF);
     }
 

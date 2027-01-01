@@ -685,6 +685,7 @@ test: build
 	@PYTHONUNBUFFERED=1 python3 scripts/test_gfx_input_shm.py
 	@PYTHONUNBUFFERED=1 python3 scripts/test_rtc_rng_net.py
 	@PYTHONUNBUFFERED=1 python3 scripts/test_vfs_ext2_robust.py
+	@PYTHONUNBUFFERED=1 python3 scripts/test_large_process.py
 	@PYTHONUNBUFFERED=1 python3 scripts/test_rlimit.py
 	@PYTHONUNBUFFERED=1 python3 scripts/test_process_lifetime.py
 	@PYTHONUNBUFFERED=1 python3 scripts/test_wait_cancel.py

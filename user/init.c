@@ -14,6 +14,7 @@ extern long u_mmap(void *addr, unsigned long len, long prot, long flags,
                    long fd, long off);
 extern long u_mprotect(void *addr, unsigned long len, long prot);
 extern long u_munmap(void *addr, unsigned long len);
+extern long u_brk(void *addr);
 extern long u_getpid(void);
 extern long u_getppid(void);
 extern long u_uname(void *buf);
@@ -98,6 +99,14 @@ extern int pthread_mutex_unlock(pthread_mutex_t *m);
 extern int pthread_mutex_trylock(pthread_mutex_t *m);
 extern long u_gettid(void);
 typedef unsigned long pthread_t;
+typedef struct {
+    unsigned long stack_size;
+    unsigned long guard_size;
+} pthread_attr_t;
+extern int pthread_attr_init(pthread_attr_t *attr);
+extern int pthread_attr_destroy(pthread_attr_t *attr);
+extern int pthread_attr_setstacksize(pthread_attr_t *attr, unsigned long stacksize);
+extern int pthread_attr_getstacksize(const pthread_attr_t *attr, unsigned long *stacksize);
 extern int pthread_create(pthread_t *thread, void *attr, void *(*start_routine)(void *),
                           void *arg);
 extern int pthread_join(pthread_t thread, void **retval);
@@ -5574,6 +5583,479 @@ static int rtc_rng_net_probe(void) {
     return 0;
 }
 
+
+/* ---------------------------------------------------------------------------
+ * Block 4 foundation probe: large process & memory limits
+ *   1. Main stack demand growth (>= 1.5 MiB) + PROT_NONE guard page SIGSEGV
+ *   2. Multithreaded large stacks (1 MiB default + 2 MiB pthread_attr)
+ *   3. High VMA count (> 240 VMAs across vma_extra) + /proc/self/maps + fork COW + multi-VMA munmap
+ *   4. Large sparse anonymous mmap (64 MiB) + large brk heap (8 MiB) + fork COW
+ *   5. Large execve argv (24 args) + envp (12 vars)
+ *   6. 8-round large-process churn with /proc/meminfo MemFree conservation
+ * ------------------------------------------------------------------------- */
+
+static unsigned long lp_stack_recurse(int depth, unsigned long acc) {
+    volatile unsigned char buf[16384];
+    unsigned long tag = (unsigned long)(depth * 131 + 17);
+    buf[0] = (unsigned char)(tag & 0xFF);
+    buf[4096] = (unsigned char)((tag >> 1) & 0xFF);
+    buf[8192] = (unsigned char)((tag >> 2) & 0xFF);
+    buf[12288] = (unsigned char)((tag >> 3) & 0xFF);
+    buf[16383] = (unsigned char)((tag >> 4) & 0xFF);
+    acc = acc + (unsigned long)buf[0] + (unsigned long)buf[4096]
+              + (unsigned long)buf[8192] + (unsigned long)buf[12288]
+              + (unsigned long)buf[16383];
+    if (depth <= 1) {
+        return acc;
+    }
+    return lp_stack_recurse(depth - 1, acc);
+}
+
+static void *lp_thread_384k(void *arg) {
+    unsigned long id = (unsigned long)arg;
+    volatile unsigned char buf[393216]; /* 384 KiB on default 1 MiB thread stack */
+    unsigned long i;
+    unsigned long sum = 0;
+    for (i = 0; i < 393216UL; i += 4096UL) {
+        buf[i] = (unsigned char)((id + (i >> 12)) & 0xFF);
+    }
+    for (i = 0; i < 393216UL; i += 4096UL) {
+        sum = sum + (unsigned long)buf[i];
+    }
+    return (void *)sum;
+}
+
+static void *lp_thread_768k(void *arg) {
+    unsigned long id = (unsigned long)arg;
+    volatile unsigned char buf[786432]; /* 768 KiB on custom 2 MiB thread stack */
+    unsigned long i;
+    unsigned long sum = 0;
+    for (i = 0; i < 786432UL; i += 4096UL) {
+        buf[i] = (unsigned char)((id * 3 + (i >> 12)) & 0xFF);
+    }
+    for (i = 0; i < 786432UL; i += 4096UL) {
+        sum = sum + (unsigned long)buf[i];
+    }
+    return (void *)sum;
+}
+
+static void *lp_thread_256k(void *arg) {
+    unsigned long id = (unsigned long)arg;
+    volatile unsigned char buf[262144];
+    unsigned long i;
+    unsigned long sum = 0;
+    for (i = 0; i < 262144UL; i += 4096UL) {
+        buf[i] = (unsigned char)((id + (i >> 12)) & 0xFF);
+    }
+    for (i = 0; i < 262144UL; i += 4096UL) {
+        sum = sum + (unsigned long)buf[i];
+    }
+    return (void *)sum;
+}
+
+static unsigned long lp_read_memfree_kb(void) {
+    char buf[512];
+    long fd = u_open("/proc/meminfo", 0, 0);
+    long n;
+    long i;
+    if (fd < 0) return 0;
+    n = u_read(fd, buf, 511);
+    u_close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    for (i = 0; i + 8 < n; i++) {
+        if (buf[i] == 'M' && buf[i + 1] == 'e' && buf[i + 2] == 'm'
+            && buf[i + 3] == 'F' && buf[i + 4] == 'r' && buf[i + 5] == 'e'
+            && buf[i + 6] == 'e' && buf[i + 7] == ':') {
+            unsigned long v = 0;
+            i += 8;
+            while (i < n && (buf[i] == ' ' || buf[i] == '\t')) i++;
+            while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+                v = v * 10UL + (unsigned long)(buf[i] - '0');
+                i++;
+            }
+            return v;
+        }
+    }
+    return 0;
+}
+
+static int lp_buf_has(const char *buf, long n, const char *needle) {
+    long nl = (long)strlen(needle);
+    long i;
+    long j;
+    if (nl <= 0 || n < nl) return 0;
+    for (i = 0; i <= n - nl; i++) {
+        for (j = 0; j < nl; j++) {
+            if (buf[i + j] != needle[j]) break;
+        }
+        if (j == nl) return 1;
+    }
+    return 0;
+}
+
+static int large_proc_argv_probe(int argc, char **argv) {
+    char ebuf[256];
+    long fd;
+    long n;
+    if (argc != 24) {
+        printf("[LARGE-PROC] FAIL argv count=%d expected=24\n", argc);
+        return 1;
+    }
+    if (strcmp(argv[2], "arg02") != 0 || strcmp(argv[12], "arg12") != 0
+        || strcmp(argv[23], "arg23") != 0) {
+        printf("[LARGE-PROC] FAIL argv content: %s %s %s\n", argv[2], argv[12], argv[23]);
+        return 2;
+    }
+    fd = u_open("/proc/self/environ", 0, 0);
+    if (fd < 0) {
+        puts("[LARGE-PROC] FAIL open /proc/self/environ");
+        return 3;
+    }
+    n = u_read(fd, ebuf, 255);
+    u_close(fd);
+    if (n <= 0 || !lp_buf_has(ebuf, n, "LP_E00=v00") || !lp_buf_has(ebuf, n, "LP_E11=v11")) {
+        puts("[LARGE-PROC] FAIL envp content");
+        return 4;
+    }
+    puts("[LARGE-PROC] PASS execve 24-argv + 12-envp");
+    return 0;
+}
+
+static int large_proc_probe(void) {
+    long pid;
+    long st = 0;
+
+    puts("[LARGE-PROC] start Block 4 large process & memory limits probe");
+
+    /* 1. Main stack demand growth (>= 1.5 MiB) + guard page SIGSEGV */
+    {
+        unsigned long expect = 0;
+        int d;
+        for (d = 96; d >= 1; d--) {
+            unsigned long tag = (unsigned long)(d * 131 + 17);
+            expect += (tag & 0xFF) + ((tag >> 1) & 0xFF) + ((tag >> 2) & 0xFF)
+                    + ((tag >> 3) & 0xFF) + ((tag >> 4) & 0xFF);
+        }
+        pid = u_fork();
+        if (pid < 0) { puts("[LARGE-PROC] FAIL fork stack grow"); return 10; }
+        if (pid == 0) {
+            unsigned long got = lp_stack_recurse(96, 0);
+            if (got != expect) {
+                printf("[LARGE-PROC] FAIL stack checksum got=%lu expect=%lu\n", got, expect);
+                u_exit(11);
+            }
+            u_exit(0);
+        }
+        if (u_wait4(pid, &st, 0, 0) != pid || st != 0) {
+            printf("[LARGE-PROC] FAIL stack grow child st=%ld\n", st);
+            return 12;
+        }
+
+        /* Guard page at 0x7e7ff000 (immediately below 16 MiB stack 0x7e800000..0x7f800000) */
+        pid = u_fork();
+        if (pid < 0) { puts("[LARGE-PROC] FAIL fork stack guard"); return 13; }
+        if (pid == 0) {
+            volatile unsigned char *guard = (volatile unsigned char *)0x7e7ff000UL;
+            *guard = 0xAA;
+            u_exit(0); /* must not reach here */
+        }
+        st = 0;
+        /* fakeos reports fatal signals as wait status (128 + signal) << 8. */
+        if (u_wait4(pid, &st, 0, 0) != pid || st != ((128 + 11) << 8)) {
+            printf("[LARGE-PROC] FAIL stack guard expected SIGSEGV(11), got st=%ld\n", st);
+            return 14;
+        }
+        puts("[LARGE-PROC] PASS main stack 1.5MiB demand growth + guard page SIGSEGV");
+    }
+
+    /* 2. Multithreaded large stacks (default 1 MiB + custom 2 MiB via pthread_attr) */
+    {
+        pthread_t th[4];
+        pthread_attr_t attr;
+        void *rv[4];
+        unsigned long exp0 = 0;
+        unsigned long exp1 = 0;
+        unsigned long exp2 = 0;
+        unsigned long exp3 = 0;
+        unsigned long k;
+        for (k = 0; k < 96; k++) {
+            exp0 += (1UL + k) & 0xFF;
+            exp1 += (2UL + k) & 0xFF;
+        }
+        for (k = 0; k < 192; k++) {
+            exp2 += (9UL + k) & 0xFF;
+            exp3 += (12UL + k) & 0xFF;
+        }
+        if (pthread_attr_init(&attr) != 0 || pthread_attr_setstacksize(&attr, 2097152UL) != 0) {
+            puts("[LARGE-PROC] FAIL pthread_attr_setstacksize");
+            return 20;
+        }
+        if (pthread_create(&th[0], 0, lp_thread_384k, (void *)1UL) != 0
+            || pthread_create(&th[1], 0, lp_thread_384k, (void *)2UL) != 0
+            || pthread_create(&th[2], &attr, lp_thread_768k, (void *)3UL) != 0
+            || pthread_create(&th[3], &attr, lp_thread_768k, (void *)4UL) != 0) {
+            puts("[LARGE-PROC] FAIL pthread_create large stacks");
+            return 21;
+        }
+        pthread_attr_destroy(&attr);
+        for (k = 0; k < 4; k++) {
+            rv[k] = 0;
+            if (pthread_join(th[k], &rv[k]) != 0) {
+                printf("[LARGE-PROC] FAIL pthread_join %lu\n", k);
+                return 22;
+            }
+        }
+        if ((unsigned long)rv[0] != exp0 || (unsigned long)rv[1] != exp1
+            || (unsigned long)rv[2] != exp2 || (unsigned long)rv[3] != exp3) {
+            printf("[LARGE-PROC] FAIL thread checksums %lu/%lu %lu/%lu %lu/%lu %lu/%lu\n",
+                   (unsigned long)rv[0], exp0, (unsigned long)rv[1], exp1,
+                   (unsigned long)rv[2], exp2, (unsigned long)rv[3], exp3);
+            return 23;
+        }
+        puts("[LARGE-PROC] PASS 4-thread large stacks (2x384KiB + 2x768KiB)");
+    }
+
+    /* 3. High VMA count (> 240 VMAs across vma_extra) + /proc/self/maps + fork COW + multi-VMA munmap */
+    {
+        unsigned char *ptrs[180];
+        int i;
+        for (i = 0; i < 180; i++) {
+            long r = u_mmap(0, 16384, 3, 0x22, -1, 0);
+            if (r == -1 || r == 0) {
+                printf("[LARGE-PROC] FAIL mmap vma %d\n", i);
+                return 30;
+            }
+            ptrs[i] = (unsigned char *)r;
+            ptrs[i][0] = (unsigned char)(i & 0xFF);
+            ptrs[i][12288] = (unsigned char)((i * 7 + 3) & 0xFF);
+        }
+        /* Split 30 VMAs into 3 each via mprotect (+60 VMAs => >= 240 VMAs) */
+        for (i = 0; i < 30; i++) {
+            if (u_mprotect(ptrs[i] + 4096, 4096, 1) != 0) {
+                printf("[LARGE-PROC] FAIL mprotect split %d\n", i);
+                return 31;
+            }
+        }
+        /* Verify /proc/self/maps handles > 64 VMAs safely */
+        {
+            char mbuf[2048];
+            long fd = u_open("/proc/self/maps", 0, 0);
+            long n;
+            if (fd < 0) { puts("[LARGE-PROC] FAIL open /proc/self/maps"); return 32; }
+            n = u_read(fd, mbuf, 2048);
+            u_close(fd);
+            if (n < 1000) {
+                printf("[LARGE-PROC] FAIL /proc/self/maps too short: %ld\n", n);
+                return 33;
+            }
+        }
+        /* Fork with > 240 VMAs active and verify COW isolation */
+        pid = u_fork();
+        if (pid < 0) { puts("[LARGE-PROC] FAIL fork >240 VMAs"); return 34; }
+        if (pid == 0) {
+            if (ptrs[0][0] != 0 || ptrs[90][0] != 90 || ptrs[179][0] != 179
+                || ptrs[179][12288] != (unsigned char)((179 * 7 + 3) & 0xFF)) {
+                u_exit(35);
+            }
+            ptrs[179][0] = 0x55;
+            u_exit(0);
+        }
+        st = 0;
+        if (u_wait4(pid, &st, 0, 0) != pid || st != 0) {
+            printf("[LARGE-PROC] FAIL >240 VMA fork child st=%ld\n", st);
+            return 36;
+        }
+        if (ptrs[179][0] != 179) {
+            puts("[LARGE-PROC] FAIL >240 VMA COW corrupted parent");
+            return 37;
+        }
+        /* Unmap all 180 regions (including multi-VMA munmap on split regions) */
+        for (i = 0; i < 180; i++) {
+            if (u_munmap(ptrs[i], 16384) != 0) {
+                printf("[LARGE-PROC] FAIL munmap vma %d\n", i);
+                return 38;
+            }
+        }
+        puts("[LARGE-PROC] PASS 240+ VMAs (mmap+mprotect split+/proc/self/maps+fork COW+multi-VMA munmap)");
+    }
+
+    /* 4. Large sparse anonymous mmap (64 MiB) + large brk heap (8 MiB) + fork COW */
+    {
+        unsigned long big_len = 64UL * 1024UL * 1024UL;
+        long r = u_mmap(0, big_len, 3, 0x22, -1, 0);
+        unsigned char *big;
+        unsigned long offs[5];
+        long brk0;
+        long brk1;
+        unsigned char *heap;
+        int i;
+        if (r == -1 || r == 0) {
+            puts("[LARGE-PROC] FAIL 64MiB sparse mmap");
+            return 40;
+        }
+        big = (unsigned char *)r;
+        offs[0] = 0;
+        offs[1] = 16UL * 1024UL * 1024UL;
+        offs[2] = 32UL * 1024UL * 1024UL;
+        offs[3] = 48UL * 1024UL * 1024UL;
+        offs[4] = 63UL * 1024UL * 1024UL;
+        for (i = 0; i < 5; i++) {
+            *(unsigned long *)(big + offs[i]) = 0x1122334455660000UL + (unsigned long)i;
+        }
+
+        brk0 = u_brk(0);
+        brk1 = u_brk((void *)(brk0 + (long)(8UL * 1024UL * 1024UL)));
+        if (brk0 <= 0 || brk1 < brk0 + (long)(8UL * 1024UL * 1024UL)) {
+            printf("[LARGE-PROC] FAIL 8MiB brk brk0=%ld brk1=%ld\n", brk0, brk1);
+            return 41;
+        }
+        heap = (unsigned char *)brk0;
+        for (i = 0; i < 32; i++) {
+            *(unsigned long *)(heap + (unsigned long)i * 262144UL) = 0xAABBCCDD00000000UL + (unsigned long)i;
+        }
+
+        pid = u_fork();
+        if (pid < 0) { puts("[LARGE-PROC] FAIL fork 64MiB+8MiB"); return 42; }
+        if (pid == 0) {
+            for (i = 0; i < 5; i++) {
+                if (*(unsigned long *)(big + offs[i]) != 0x1122334455660000UL + (unsigned long)i) {
+                    u_exit(43);
+                }
+                *(unsigned long *)(big + offs[i]) = 0xCAFE0000UL + (unsigned long)i;
+            }
+            for (i = 0; i < 32; i++) {
+                if (*(unsigned long *)(heap + (unsigned long)i * 262144UL) != 0xAABBCCDD00000000UL + (unsigned long)i) {
+                    u_exit(44);
+                }
+                *(unsigned long *)(heap + (unsigned long)i * 262144UL) = 0xBEEF0000UL + (unsigned long)i;
+            }
+            u_exit(0);
+        }
+        st = 0;
+        if (u_wait4(pid, &st, 0, 0) != pid || st != 0) {
+            printf("[LARGE-PROC] FAIL 64MiB+8MiB COW child st=%ld\n", st);
+            return 45;
+        }
+        for (i = 0; i < 5; i++) {
+            if (*(unsigned long *)(big + offs[i]) != 0x1122334455660000UL + (unsigned long)i) {
+                puts("[LARGE-PROC] FAIL 64MiB sparse mmap COW corrupted parent");
+                return 46;
+            }
+        }
+        for (i = 0; i < 32; i++) {
+            if (*(unsigned long *)(heap + (unsigned long)i * 262144UL) != 0xAABBCCDD00000000UL + (unsigned long)i) {
+                puts("[LARGE-PROC] FAIL 8MiB brk COW corrupted parent");
+                return 47;
+            }
+        }
+        if (u_munmap(big, big_len) != 0) {
+            puts("[LARGE-PROC] FAIL munmap 64MiB");
+            return 48;
+        }
+        puts("[LARGE-PROC] PASS 64MiB sparse mmap + 8MiB brk + fork COW");
+    }
+
+    /* 5. Large execve argv (24 args) + envp (12 vars) */
+    {
+        char *av[25];
+        char *ev[13];
+        av[0] = "/bin/init";
+        av[1] = "--large-proc-argv";
+        av[2] = "arg02"; av[3] = "arg03"; av[4] = "arg04"; av[5] = "arg05";
+        av[6] = "arg06"; av[7] = "arg07"; av[8] = "arg08"; av[9] = "arg09";
+        av[10] = "arg10"; av[11] = "arg11"; av[12] = "arg12"; av[13] = "arg13";
+        av[14] = "arg14"; av[15] = "arg15"; av[16] = "arg16"; av[17] = "arg17";
+        av[18] = "arg18"; av[19] = "arg19"; av[20] = "arg20"; av[21] = "arg21";
+        av[22] = "arg22"; av[23] = "arg23"; av[24] = 0;
+
+        ev[0] = "LP_E00=v00"; ev[1] = "LP_E01=v01"; ev[2] = "LP_E02=v02"; ev[3] = "LP_E03=v03";
+        ev[4] = "LP_E04=v04"; ev[5] = "LP_E05=v05"; ev[6] = "LP_E06=v06"; ev[7] = "LP_E07=v07";
+        ev[8] = "LP_E08=v08"; ev[9] = "LP_E09=v09"; ev[10] = "LP_E10=v10"; ev[11] = "LP_E11=v11";
+        ev[12] = 0;
+
+        pid = u_fork();
+        if (pid < 0) { puts("[LARGE-PROC] FAIL fork execve"); return 50; }
+        if (pid == 0) {
+            u_execve("/bin/init", av, ev);
+            u_exit(51);
+        }
+        st = 0;
+        if (u_wait4(pid, &st, 0, 0) != pid || st != 0) {
+            printf("[LARGE-PROC] FAIL execve 24-argv child st=%ld\n", st);
+            return 52;
+        }
+    }
+
+    /* 6. 8-round large-process churn + /proc/meminfo MemFree conservation */
+    {
+        unsigned long free_before = 0;
+        unsigned long free_after = 0;
+        int round;
+        for (round = 0; round < 9; round++) {
+            if (round == 1) {
+                free_before = lp_read_memfree_kb();
+            }
+            pid = u_fork();
+            if (pid < 0) {
+                printf("[LARGE-PROC] FAIL churn fork round %d\n", round);
+                return 60;
+            }
+            if (pid == 0) {
+                long r = u_mmap(0, 48UL * 1024UL * 1024UL, 3, 0x22, -1, 0);
+                unsigned char *p;
+                long b0;
+                int j;
+                pthread_t t0;
+                pthread_t t1;
+                void *rv0 = 0;
+                void *rv1 = 0;
+                if (r == -1 || r == 0) u_exit(61);
+                p = (unsigned char *)r;
+                for (j = 0; j < 8; j++) {
+                    p[(unsigned long)j * 6UL * 1024UL * 1024UL] = (unsigned char)(round + j);
+                }
+                b0 = u_brk(0);
+                if (u_brk((void *)(b0 + (long)(4UL * 1024UL * 1024UL))) < b0 + (long)(4UL * 1024UL * 1024UL)) {
+                    u_exit(62);
+                }
+                for (j = 0; j < 16; j++) {
+                    ((unsigned char *)b0)[(unsigned long)j * 262144UL] = (unsigned char)(j + 1);
+                }
+                for (j = 0; j < 100; j++) {
+                    long m = u_mmap(0, 8192, 3, 0x22, -1, 0);
+                    if (m == -1 || m == 0) u_exit(63);
+                    ((unsigned char *)m)[0] = (unsigned char)j;
+                }
+                (void)lp_stack_recurse(32, 0); /* 512 KiB main stack */
+                if (pthread_create(&t0, 0, lp_thread_256k, (void *)1UL) != 0
+                    || pthread_create(&t1, 0, lp_thread_256k, (void *)2UL) != 0) {
+                    u_exit(64);
+                }
+                pthread_join(t0, &rv0);
+                pthread_join(t1, &rv1);
+                u_exit(0);
+            }
+            st = 0;
+            if (u_wait4(pid, &st, 0, 0) != pid || st != 0) {
+                printf("[LARGE-PROC] FAIL churn round %d st=%ld\n", round, st);
+                return 65;
+            }
+        }
+        free_after = lp_read_memfree_kb();
+        printf("[LARGE-PROC] meminfo churn MemFree before=%lu KiB after=%lu KiB\n",
+               free_before, free_after);
+        if (free_before == 0 || free_after == 0 || free_after + 512UL < free_before) {
+            puts("[LARGE-PROC] FAIL MemFree physical page leak detected");
+            return 66;
+        }
+        puts("[LARGE-PROC] PASS 8-round large-process churn MemFree conserved");
+    }
+
+    puts("[LARGE-PROC] PASS all Block 4 foundation checks");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if(argc==3 && strcmp(argv[1],"--park-probe")==0)return park_probe(argv[2][0]-'0');
     if(argc==2 && strcmp(argv[1],"--native-child")==0)return native_child_entry();
@@ -5586,6 +6068,8 @@ int main(int argc, char **argv) {
     if(argc==2 && strcmp(argv[1],"--rtc-rng-net")==0)return rtc_rng_net_probe();
     if(argc==2 && strcmp(argv[1],"--vfs-ext2-robust")==0)return vfs_ext2_robust_probe();
     if(argc==2 && strcmp(argv[1],"--vfs-ext2-verify")==0)return vfs_ext2_verify_probe();
+    if(argc==2 && strcmp(argv[1],"--large-proc")==0)return large_proc_probe();
+    if(argc>=2 && strcmp(argv[1],"--large-proc-argv")==0)return large_proc_argv_probe(argc, argv);
     if(argc==2 && strcmp(argv[1],"--rlimit")==0)return rlimit_probe();
     if(argc==2 && strcmp(argv[1],"--net-raw")==0)return net_raw_probe();
     char *sh_argv[2];

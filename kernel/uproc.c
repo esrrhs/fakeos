@@ -50,17 +50,17 @@ enum {
      * address. 0x7f800000 stays positive, clears the 1 GiB mmap ceiling and
      * leaves the compiler the deep -O0 frames it needs (Linux soft limit). */
     UPROC_STACK_TOP  = 0x7f800000,       /* user stack top VA          */
-    UPROC_STACK_SIZE = 0x00800000,       /* 8 MiB demand-paged RW      */
+    UPROC_STACK_SIZE = 0x01000000,       /* 16 MiB demand-paged RW     */
     UPROC_TEST_CHILDREN = 2,            /* init forks two COW probes  */
     MONITOR_PHASE1_TICKS = 1500,        /* 15 s: COW children deadline  */
     MONITOR_PHASE2_TICKS = 3000,        /* 30 s: shell exit deadline    */
 
-    ELF_MAX_PHDR     = 16,              /* sanity cap on program headers */
-    ELF_MAX_SEGSZ    = 0x01000000,      /* 16 MiB per segment           */
+    ELF_MAX_PHDR     = 32,              /* sanity cap on program headers */
+    ELF_MAX_SEGSZ    = 0x04000000,      /* 64 MiB per segment           */
 
-    EXEC_MAX_ARGC    = 8,
-    EXEC_MAX_ENVC    = 8,               /* envp cap (same slot size)  */
-    EXEC_ARG_SLOT    = 128,             /* fixed per-arg/env kernel slot */
+    EXEC_MAX_ARGC    = 64,
+    EXEC_MAX_ENVC    = 32,              /* envp cap (same slot size)  */
+    EXEC_ARG_SLOT    = 256,             /* fixed per-arg/env kernel slot */
     EXEC_PATH_MAX    = 512,
     EXEC_INO_FILE    = 1                /* fs INO_FILE (enum not exported) */
 };
@@ -341,8 +341,10 @@ static u32 read_user_u64(u64 as, u64 uva, u64 *out) {
 extern u32 sched_exec_quiesce(void);
 static u64 execve_exclusive(u64 path_u, u64 argv_u, u64 envp_u, u64 frame_p) {
     char path[EXEC_PATH_MAX];
-    char argbuf[EXEC_MAX_ARGC * EXEC_ARG_SLOT];
+    char *argbuf = 0;
+    char *envbuf = 0;
     u32 argc = 0;
+    u32 envc = 0;
     u64 as;
     u32 ino;
     u64 kva;
@@ -353,99 +355,95 @@ static u64 execve_exclusive(u64 path_u, u64 argv_u, u64 envp_u, u64 frame_p) {
     u64 old_as;
     struct exec_frame *f;
     u32 i;
+    u64 err_rc = (u64)(-1);
 
     as = sched_current_as_h();
-    if (as == 0 || frame_p == 0 || !copy_user_path_follow(path, path_u, 1)) {
+    if (as == 0 || frame_p == 0 || argv_u == 0 || !copy_user_path_follow(path, path_u, 1)) {
         return (u64)(-1);
     }
 
-    /* Parse argv: up to EXEC_MAX_ARGC pointers, each string <= 127 chars.
-     * Vector slots are read one at a time with per-page validation. */
-    if (argv_u == 0) {
+    argbuf = (char *)mem.kmalloc((u64)EXEC_MAX_ARGC * EXEC_ARG_SLOT);
+    envbuf = (char *)mem.kmalloc((u64)EXEC_MAX_ENVC * EXEC_ARG_SLOT);
+    if (argbuf == 0 || envbuf == 0) {
+        if (argbuf != 0) mem.kfree(argbuf);
+        if (envbuf != 0) mem.kfree(envbuf);
         return (u64)(-1);
     }
-    {
-        for (i = 0; i <= EXEC_MAX_ARGC; i++) {
-            u64 slot_uva = argv_u + (u64)i * 8;
-            u64 p = 0;
-            char *dst;
-            if (slot_uva < argv_u) {
-                return (u64)(-1);           /* wrap */
-            }
-            if (!read_user_u64(as, slot_uva, &p)) {
-                return (u64)(-1);
-            }
-            if (p == 0) {
-                break;                      /* argv terminator */
-            }
-            if (i == EXEC_MAX_ARGC) {
-                return (u64)(-1);           /* too many arguments */
-            }
-            dst = argbuf + (u64)argc * EXEC_ARG_SLOT;
-            if (!copy_user_cstring(dst, p, EXEC_ARG_SLOT - 1)) {
-                return (u64)(-1);
-            }
-            argc++;
+
+    /* Parse argv: up to EXEC_MAX_ARGC pointers, each string <= EXEC_ARG_SLOT-1 chars. */
+    for (i = 0; i <= EXEC_MAX_ARGC; i++) {
+        u64 slot_uva = argv_u + (u64)i * 8;
+        u64 p = 0;
+        char *dst;
+        if (slot_uva < argv_u || !read_user_u64(as, slot_uva, &p)) {
+            goto fail;
         }
+        if (p == 0) {
+            break;
+        }
+        if (i == EXEC_MAX_ARGC) {
+            goto fail;
+        }
+        dst = argbuf + (u64)argc * EXEC_ARG_SLOT;
+        if (!copy_user_cstring(dst, p, EXEC_ARG_SLOT - 1)) {
+            goto fail;
+        }
+        argc++;
     }
 
     /* Parse envp the same way as argv (NULL or empty => envc=0). */
-    {
-        char envbuf[EXEC_MAX_ENVC * EXEC_ARG_SLOT];
-        u32 envc = 0;
-        if (envp_u != 0) {
-            for (i = 0; i <= EXEC_MAX_ENVC; i++) {
-                u64 slot_uva = envp_u + (u64)i * 8;
-                u64 p = 0;
-                char *dst;
-                if (slot_uva < envp_u) {
-                    return (u64)(-1);
-                }
-                if (!read_user_u64(as, slot_uva, &p)) {
-                    return (u64)(-1);
-                }
-                if (p == 0) {
-                    break;
-                }
-                if (i == EXEC_MAX_ENVC) {
-                    return (u64)(-1);
-                }
-                dst = envbuf + (u64)envc * EXEC_ARG_SLOT;
-                if (!copy_user_cstring(dst, p, EXEC_ARG_SLOT - 1)) {
-                    return (u64)(-1);
-                }
-                envc++;
+    if (envp_u != 0) {
+        for (i = 0; i <= EXEC_MAX_ENVC; i++) {
+            u64 slot_uva = envp_u + (u64)i * 8;
+            u64 p = 0;
+            char *dst;
+            if (slot_uva < envp_u || !read_user_u64(as, slot_uva, &p)) {
+                goto fail;
             }
-        }
-
-        ino = fs.fs_lookup(path);
-        if (fs.fs_ino_kind(ino) != EXEC_INO_FILE) {
-            return (u64)(-1);
-        }
-        kva = fs.fs_ino_data(ino);
-        size = fs.fs_ino_size(ino);
-        if (kva == 0 || size == 0) {
-            return (u64)(-1);
-        }
-
-        if (!proc_build_image(kva, size, argc, argbuf, envc, envbuf,
-                              &entry, &sp, &new_as)) {
-            return (u64)(-1);
-        }
-        /* Peers still run the old image until this returns. A timeout
-         * destroys the unmapped new image and clears their cancel flags. */
-        if (!sched_exec_quiesce()) {
-            mem.as_destroy_h(new_as);
-            return (u64)-16;
-        }
-        sched_set_cmdline_argv(argc, argbuf);
-        if (envc == 0) {
-            /* Preserve FAKECC_PKG for kbuild/fakecc when callers pass NULL. */
-            sched_set_environ_default();
-        } else {
-            sched_set_environ_envp(envc, envbuf);
+            if (p == 0) {
+                break;
+            }
+            if (i == EXEC_MAX_ENVC) {
+                goto fail;
+            }
+            dst = envbuf + (u64)envc * EXEC_ARG_SLOT;
+            if (!copy_user_cstring(dst, p, EXEC_ARG_SLOT - 1)) {
+                goto fail;
+            }
+            envc++;
         }
     }
+
+    ino = fs.fs_lookup(path);
+    if (fs.fs_ino_kind(ino) != EXEC_INO_FILE) {
+        goto fail;
+    }
+    kva = fs.fs_ino_data(ino);
+    size = fs.fs_ino_size(ino);
+    if (kva == 0 || size == 0) {
+        goto fail;
+    }
+
+    if (!proc_build_image(kva, size, argc, argbuf, envc, envbuf,
+                          &entry, &sp, &new_as)) {
+        goto fail;
+    }
+    /* Peers still run the old image until this returns. A timeout
+     * destroys the unmapped new image and clears their cancel flags. */
+    if (!sched_exec_quiesce()) {
+        mem.as_destroy_h(new_as);
+        err_rc = (u64)-16;
+        goto fail;
+    }
+    sched_set_cmdline_argv(argc, argbuf);
+    if (envc == 0) {
+        /* Preserve FAKECC_PKG for kbuild/fakecc when callers pass NULL. */
+        sched_set_environ_default();
+    } else {
+        sched_set_environ_envp(envc, envbuf);
+    }
+    mem.kfree(argbuf);
+    mem.kfree(envbuf);
 
     /* Commit: switch TCB + CR3 to the new space, then drop the old one. Kernel
      * stacks and this frame live in the shared higher half and survive. */
@@ -460,6 +458,10 @@ static u64 execve_exclusive(u64 path_u, u64 argv_u, u64 envp_u, u64 frame_p) {
     f->rip = entry;
     f->usersp = sp;
     return 0;                          /* epilogue returns RAX into new image */
+fail:
+    mem.kfree(argbuf);
+    mem.kfree(envbuf);
+    return err_rc;
 }
 
 extern u32 sched_process_image_begin(void);
@@ -620,8 +622,8 @@ struct uproc_spawn_img {
 
 u32 uproc_prepare_spawn_image(struct uproc_spawn_img *img) {
     char path[EXEC_PATH_MAX];
-    char argbuf[EXEC_MAX_ARGC * EXEC_ARG_SLOT];
-    char envbuf[EXEC_MAX_ENVC * EXEC_ARG_SLOT];
+    char *argbuf = 0;
+    char *envbuf = 0;
     u32 argc = 0;
     u32 envc = 0;
     u64 as;
@@ -631,6 +633,13 @@ u32 uproc_prepare_spawn_image(struct uproc_spawn_img *img) {
     if (img == 0) return 0;
     as = sched_current_as_h();
     if (as == 0 || !copy_user_path_follow(path, img->path_u, 1)) {
+        return 0;
+    }
+    argbuf = (char *)mem.kmalloc((u64)EXEC_MAX_ARGC * EXEC_ARG_SLOT);
+    envbuf = (char *)mem.kmalloc((u64)EXEC_MAX_ENVC * EXEC_ARG_SLOT);
+    if (argbuf == 0 || envbuf == 0) {
+        if (argbuf != 0) mem.kfree(argbuf);
+        if (envbuf != 0) mem.kfree(envbuf);
         return 0;
     }
 
@@ -649,12 +658,12 @@ u32 uproc_prepare_spawn_image(struct uproc_spawn_img *img) {
             u64 p = 0;
             char *dst;
             if (slot_uva < img->argv_u || !read_user_u64(as, slot_uva, &p)) {
-                return 0;
+                goto spawn_fail;
             }
             if (p == 0) break;
-            if (i == EXEC_MAX_ARGC) return 0;
+            if (i == EXEC_MAX_ARGC) goto spawn_fail;
             dst = argbuf + (u64)argc * EXEC_ARG_SLOT;
-            if (!copy_user_cstring(dst, p, EXEC_ARG_SLOT - 1)) return 0;
+            if (!copy_user_cstring(dst, p, EXEC_ARG_SLOT - 1)) goto spawn_fail;
             argc = argc + 1;
         }
     }
@@ -665,12 +674,12 @@ u32 uproc_prepare_spawn_image(struct uproc_spawn_img *img) {
             u64 p = 0;
             char *dst;
             if (slot_uva < img->envp_u || !read_user_u64(as, slot_uva, &p)) {
-                return 0;
+                goto spawn_fail;
             }
             if (p == 0) break;
-            if (i == EXEC_MAX_ENVC) return 0;
+            if (i == EXEC_MAX_ENVC) goto spawn_fail;
             dst = envbuf + (u64)envc * EXEC_ARG_SLOT;
-            if (!copy_user_cstring(dst, p, EXEC_ARG_SLOT - 1)) return 0;
+            if (!copy_user_cstring(dst, p, EXEC_ARG_SLOT - 1)) goto spawn_fail;
             envc = envc + 1;
         }
     }
@@ -684,17 +693,17 @@ u32 uproc_prepare_spawn_image(struct uproc_spawn_img *img) {
         void *kbuf;
         if (!fs.ext2_mounted()
             || !fs.ext2_stat_path(path, &ino, &mode, &fsz, &nlink)) {
-            return 0;
+            goto spawn_fail;
         }
-        if ((mode & 0xF000) != 0x8000 || fsz == 0 || fsz > 4194304ULL) {
-            return 0;
+        if ((mode & 0xF000) != 0x8000 || fsz == 0 || fsz > 16777216ULL) {
+            goto spawn_fail;
         }
         fh = fs.ext2_open_mode(path, 0, 0);
-        if (fh == 0) return 0;
+        if (fh == 0) goto spawn_fail;
         kbuf = mem.kmalloc(fsz);
         if (kbuf == 0) {
             fs.ext2_close(fh);
-            return 0;
+            goto spawn_fail;
         }
         if (fs.ext2_read(fh, (char *)kbuf, fsz) == fsz) {
             ok = proc_build_image((u64)kbuf, fsz, argc, argbuf, envc, envbuf,
@@ -706,14 +715,14 @@ u32 uproc_prepare_spawn_image(struct uproc_spawn_img *img) {
         u32 ino = fs.fs_lookup(path);
         u64 kva;
         u64 fsz;
-        if (fs.fs_ino_kind(ino) != EXEC_INO_FILE) return 0;
+        if (fs.fs_ino_kind(ino) != EXEC_INO_FILE) goto spawn_fail;
         kva = fs.fs_ino_data(ino);
         fsz = fs.fs_ino_size(ino);
-        if (kva == 0 || fsz == 0) return 0;
+        if (kva == 0 || fsz == 0) goto spawn_fail;
         ok = proc_build_image(kva, fsz, argc, argbuf, envc, envbuf,
                               &img->out_entry, &img->out_sp, &img->out_as_h);
     }
-    if (!ok) return 0;
+    if (!ok) goto spawn_fail;
 
     /* Format cmdline & environ snapshots for the new process_owner. */
     {
@@ -760,7 +769,13 @@ u32 uproc_prepare_spawn_image(struct uproc_spawn_img *img) {
         img->environ[at] = 0;
         img->environ_len = at;
     }
+    mem.kfree(argbuf);
+    mem.kfree(envbuf);
     return 1;
+spawn_fail:
+    mem.kfree(argbuf);
+    mem.kfree(envbuf);
+    return 0;
 }
 
 /* Internal boot regression child builder. Arm before publication; all argv is

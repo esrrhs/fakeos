@@ -1166,8 +1166,11 @@ extern long u_set_tid_address(volatile unsigned int *tidptr);
 
 enum {
     PTHREAD_CLONE_FLAGS = 0x00010F00, /* CLONE_VM|FS|FILES|SIGHAND|THREAD */
-    PTHREAD_STACK_SIZE  = 65536,
-    PTHREAD_MAX         = 16,
+    PTHREAD_STACK_SIZE  = 1048576,    /* 1 MiB demand-paged default stack */
+    PTHREAD_STACK_MIN   = 65536,      /* 64 KiB minimum stack size        */
+    PTHREAD_STACK_MAX   = 8388608,    /* 8 MiB maximum stack size         */
+    PTHREAD_GUARD_SIZE  = 4096,       /* 4 KiB PROT_NONE guard page       */
+    PTHREAD_MAX         = 48,
     MAP_SHARED_ANON     = 0x21,
     MAP_PRIVATE_ANON    = 0x22,
     PROT_RW             = 3,
@@ -1180,6 +1183,40 @@ enum {
 };
 
 typedef unsigned long pthread_t;
+
+struct pthread_attr {
+    unsigned long stack_size;
+    unsigned long guard_size;
+};
+
+typedef struct pthread_attr pthread_attr_t;
+
+int pthread_attr_init(pthread_attr_t *attr) {
+    if (attr == 0) return -1;
+    attr->stack_size = (unsigned long)PTHREAD_STACK_SIZE;
+    attr->guard_size = (unsigned long)PTHREAD_GUARD_SIZE;
+    return 0;
+}
+
+int pthread_attr_destroy(pthread_attr_t *attr) {
+    (void)attr;
+    return 0;
+}
+
+int pthread_attr_setstacksize(pthread_attr_t *attr, unsigned long stacksize) {
+    if (attr == 0 || stacksize < (unsigned long)PTHREAD_STACK_MIN
+        || stacksize > (unsigned long)PTHREAD_STACK_MAX) {
+        return -1;
+    }
+    attr->stack_size = (stacksize + 4095UL) & ~4095UL;
+    return 0;
+}
+
+int pthread_attr_getstacksize(const pthread_attr_t *attr, unsigned long *stacksize) {
+    if (attr == 0 || stacksize == 0) return -1;
+    *stacksize = attr->stack_size != 0 ? attr->stack_size : (unsigned long)PTHREAD_STACK_SIZE;
+    return 0;
+}
 
 struct pthread_start;
 
@@ -1209,6 +1246,7 @@ static struct {
     unsigned long tid;
     struct pthread_start *s;
     unsigned char *stack_base;
+    unsigned long stack_total;
     void *retval;
     volatile unsigned int state; /* PT_EMPTY / PT_LIVE / PT_DEAD */
     unsigned int detached;
@@ -1222,28 +1260,31 @@ static void pthread_reclaim_dead(void) {
         if (pthread_tab[i].state == (unsigned int)PT_DEAD
             && (pthread_tab[i].detached != 0 || pthread_tab[i].joined != 0)) {
             unsigned char *base = pthread_tab[i].stack_base;
+            unsigned long total = pthread_tab[i].stack_total;
             pthread_tab[i].tid = 0;
             pthread_tab[i].s = 0;
             pthread_tab[i].stack_base = 0;
+            pthread_tab[i].stack_total = 0;
             pthread_tab[i].retval = 0;
             pthread_tab[i].detached = 0;
             pthread_tab[i].joined = 0;
             pthread_tab[i].state = (unsigned int)PT_EMPTY;
-            if (base != 0) {
-                u_munmap(base, (unsigned long)PTHREAD_STACK_SIZE);
+            if (base != 0 && total != 0) {
+                u_munmap(base, total);
             }
         }
     }
 }
 
 static int pthread_tab_add(unsigned long tid, struct pthread_start *s,
-                           unsigned char *stack) {
+                           unsigned char *stack, unsigned long total) {
     int i;
     for (i = 0; i < PTHREAD_MAX; i++) {
         if (pthread_tab[i].state == (unsigned int)PT_EMPTY) {
             pthread_tab[i].tid = tid;
             pthread_tab[i].s = s;
             pthread_tab[i].stack_base = stack;
+            pthread_tab[i].stack_total = total;
             pthread_tab[i].retval = 0;
             pthread_tab[i].detached = 0;
             pthread_tab[i].joined = 0;
@@ -1339,18 +1380,35 @@ int pthread_create(pthread_t *thread, void *attr, void *(*start_routine)(void *)
     unsigned char *stack;
     unsigned char *sp;
     struct pthread_start *s;
+    unsigned long stack_sz = (unsigned long)PTHREAD_STACK_SIZE;
+    unsigned long guard_sz = (unsigned long)PTHREAD_GUARD_SIZE;
+    unsigned long total;
     long tid;
-    (void)attr;
     pthread_reclaim_dead();
     if (thread == 0 || start_routine == 0) {
         return -1;
     }
-    stack = (unsigned char *)u_mmap(0, PTHREAD_STACK_SIZE, PROT_RW,
+    if (attr != 0) {
+        const pthread_attr_t *a = (const pthread_attr_t *)attr;
+        if (a->stack_size >= (unsigned long)PTHREAD_STACK_MIN
+            && a->stack_size <= (unsigned long)PTHREAD_STACK_MAX) {
+            stack_sz = (a->stack_size + 4095UL) & ~4095UL;
+        }
+    }
+    total = guard_sz + stack_sz;
+    stack = (unsigned char *)u_mmap(0, total, PROT_RW,
                                     MAP_PRIVATE_ANON, -1, 0);
     if (stack == (unsigned char *)-1 || stack == 0) {
         return -1;
     }
-    s = (struct pthread_start *)stack;
+    if (u_mprotect(stack, guard_sz, 0) != 0) {
+        u_munmap(stack, total);
+        return -1;
+    }
+    /* Place pthread_start at top of stack so downward growth moves away from it. */
+    sp = stack + total;
+    sp = (unsigned char *)(((unsigned long)sp - 256UL) & ~0xFUL);
+    s = (struct pthread_start *)sp;
     s->fn = start_routine;
     s->arg = arg;
     s->done = (unsigned int)PT_CTID_PENDING;
@@ -1360,14 +1418,13 @@ int pthread_create(pthread_t *thread, void *attr, void *(*start_routine)(void *)
     s->tls.self = 0;
     s->tls.tid = 0;
     s->tls.owner = 0;
-    sp = stack + PTHREAD_STACK_SIZE;
-    sp = (unsigned char *)((unsigned long)sp & ~0xFUL);
+    sp = (unsigned char *)(((unsigned long)s - 16UL) & ~0xFUL);
     tid = u_clone((unsigned long)PTHREAD_CLONE_FLAGS, sp, pthread_boot, s);
     if (tid < 0) {
-        u_munmap(stack, (unsigned long)PTHREAD_STACK_SIZE);
+        u_munmap(stack, total);
         return -1;
     }
-    if (pthread_tab_add((unsigned long)tid, s, stack) != 0) {
+    if (pthread_tab_add((unsigned long)tid, s, stack, total) != 0) {
         /* Table full: thread still runs; join will fail. */
     }
     *thread = (pthread_t)tid;
@@ -1412,9 +1469,24 @@ int pthread_join(pthread_t thread, void **retval) {
     if (retval != 0) {
         *retval = rv;
     }
-    /* Reclaim happens on a later pthread_create once finish has u_exit'd. */
-    u_yield();
-    u_yield();
+    /* CLEARTID already fired inside kernel sys_exit; reclaim stack now. */
+    if (s != 0 && s->done == 0) {
+        unsigned char *base = pthread_tab[i].stack_base;
+        unsigned long total = pthread_tab[i].stack_total;
+        pthread_tab[i].tid = 0;
+        pthread_tab[i].stack_base = 0;
+        pthread_tab[i].stack_total = 0;
+        pthread_tab[i].retval = 0;
+        pthread_tab[i].detached = 0;
+        pthread_tab[i].joined = 0;
+        pthread_tab[i].state = (unsigned int)PT_EMPTY;
+        if (base != 0 && total != 0) {
+            u_munmap(base, total);
+        }
+    } else {
+        u_yield();
+        u_yield();
+    }
     return 0;
 }
 

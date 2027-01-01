@@ -449,6 +449,21 @@ static u64 slabcc_allocs[4];
 static struct slabcc_worker_arg slabcc_args[4];
 extern void sched_yield(void);
 
+/* Protect shared self-test bookkeeping only; allocator calls stay concurrent. */
+static volatile u32 slabcc_book_lock;
+extern void spin_lock(volatile u32 *lock);
+extern void spin_unlock(volatile u32 *lock);
+extern u64 cpu_irq_save(void);
+extern void cpu_irq_restore(u64 flags);
+
+static void slabcc_record_fail(void) {
+    u64 flags = cpu_irq_save();
+    spin_lock(&slabcc_book_lock);
+    slabcc_fail = slabcc_fail + 1;
+    spin_unlock(&slabcc_book_lock);
+    cpu_irq_restore(flags);
+}
+
 static void slabcc_worker(u64 arg) {
     struct slabcc_worker_arg *a = (struct slabcc_worker_arg *)arg;
     u32 id = a->id;
@@ -469,7 +484,7 @@ static void slabcc_worker(u64 arg) {
             volatile u8 *b = (volatile u8 *)mem.kmalloc(size);
             u64 w;
             if (b == 0) {
-                slabcc_fail = slabcc_fail + 1;
+                slabcc_record_fail();
                 break;
             }
             for (w = 0; w < size; w += 64) {
@@ -477,23 +492,38 @@ static void slabcc_worker(u64 arg) {
             }
             for (w = 0; w < size; w += 64) {
                 if (b[w] != (u8)(id + k)) {
-                    slabcc_fail = slabcc_fail + 1;
+                    slabcc_record_fail();
                     break;
                 }
             }
             mine = mine + 1;
+            u32 deferred = 0;
             if ((k & 3) == (id & 3) && slabcc_ring_head < SLABCC_RING) {
                 /* Defer: freed after join from the driver context, and the
                  * ring forces cross-worker pointer lifetimes. */
-                slabcc_ring[slabcc_ring_head] = (void *)b;
-                slabcc_ring_head = slabcc_ring_head + 1;
-            } else {
+                u64 flags = cpu_irq_save();
+                spin_lock(&slabcc_book_lock);
+                if (slabcc_ring_head < SLABCC_RING) {
+                    slabcc_ring[slabcc_ring_head] = (void *)b;
+                    slabcc_ring_head = slabcc_ring_head + 1;
+                    deferred = 1;
+                }
+                spin_unlock(&slabcc_book_lock);
+                cpu_irq_restore(flags);
+            }
+            if (!deferred) {
                 mem.kfree((void *)b);
             }
         }
     }
     slabcc_allocs[id] = mine;
-    slabcc_done = slabcc_done + 1;
+    {
+        u64 flags = cpu_irq_save();
+        spin_lock(&slabcc_book_lock);
+        slabcc_done = slabcc_done + 1;
+        spin_unlock(&slabcc_book_lock);
+        cpu_irq_restore(flags);
+    }
 }
 
 /* Invoked from kmain AFTER sched_smp_start: the concurrent worker test needs
