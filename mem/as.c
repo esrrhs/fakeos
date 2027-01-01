@@ -11,6 +11,7 @@ extern u64 pmm_alloc_pages(u32 order);
 extern u64 pmm_alloc_page_node(u32 node);
 extern void pmm_free_page(u64 paddr);
 extern void pmm_free_pages(u64 paddr, u32 order);
+extern void pmm_mark_exec(u64 paddr, u32 order);
 extern u64 pmm_free_pages_count(void);
 extern void *kmalloc(u64 size);
 extern void kfree(void *ptr);
@@ -806,7 +807,7 @@ static u64 as_swap_in_page(struct address_space *as, u64 page_va, u64 pte,
     spin_unlock(&ref_lock);
     cpu_irq_restore(flags_ref);
   }
-    pt[i] = frame | leaf_perms(vma) | PTE_A;
+    pt[i] = frame | leaf_perms_for_frame(vma, frame) | PTE_A;
     invlpg_page(page_va);
     if (as->swap_pages > 0) {
         as->swap_pages = as->swap_pages - 1;
@@ -1198,6 +1199,13 @@ static u64 leaf_perms(struct vma *vma) {
     return e;
 }
 
+static u64 leaf_perms_for_frame(struct vma *vma, u64 frame) {
+    if ((vma->prot & PROT_EXEC) != 0 && frame != 0 && frame != zero_frame) {
+        pmm_mark_exec(frame, 0);
+    }
+    return leaf_perms(vma);
+}
+
 /* ---------------------------------------------------------------------------
  * Page fault handling
  *
@@ -1266,6 +1274,8 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
                 }
                 if ((vma->prot & PROT_EXEC) == 0) {
                     flags = flags | ((u64)1 << 63);
+                } else {
+                    pmm_mark_exec(huge, HUGE_ORDER);
                 }
               {
                 volatile u32 *rp = ref_ptr((u32)(huge / PAGE_SIZE));
@@ -1318,7 +1328,7 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
             if (frame == 0) {
                 return 0;
             }
-            pt[i] = frame | leaf_perms(vma);
+            pt[i] = frame | leaf_perms_for_frame(vma, frame);
             private_faults = private_faults + 1;
             invlpg_page(page_va);
             return 1;
@@ -1351,7 +1361,7 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
             }
             spin_unlock(&ref_lock);
             cpu_irq_restore(flags_ref);
-            pt[i] = frame | leaf_perms(vma);
+            pt[i] = frame | leaf_perms_for_frame(vma, frame);
             private_faults = private_faults + 1;
             invlpg_page(page_va);
             return 1;
@@ -1374,7 +1384,7 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
                 *rp = 1;
             }
           }
-            pt[i] = frame | leaf_perms(vma);
+            pt[i] = frame | leaf_perms_for_frame(vma, frame);
             private_faults++;
             clock_touch(handle, page_va);
             invlpg_page(page_va);
@@ -1393,7 +1403,7 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
                 return 0;
             }
             frame_refs[(u32)(frame / PAGE_SIZE)] = 1;
-            pt[i] = frame | leaf_perms(vma);
+            pt[i] = frame | leaf_perms_for_frame(vma, frame);
             private_faults++;
             clock_touch(handle, page_va);
             invlpg_page(page_va);
@@ -1406,7 +1416,7 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
                 return 0;
             }
             frame_refs[(u32)(frame / PAGE_SIZE)] = 1;
-            pt[i] = frame | leaf_perms(vma);
+            pt[i] = frame | leaf_perms_for_frame(vma, frame);
             private_faults++;
             clock_touch(handle, page_va);
             invlpg_page(page_va);
@@ -1470,7 +1480,7 @@ int as_handle_fault(struct address_space *as, u64 vaddr, u64 err) {
             }
             frame_refs[(u32)(fresh / PAGE_SIZE)] = 1;
             ref_sub_ge1_locked(&frame_refs[pfn]);
-            pt[i] = fresh | leaf_perms(vma);
+            pt[i] = fresh | leaf_perms_for_frame(vma, fresh);
             private_faults++;
             invlpg_page(page_va);
             spin_unlock(&ref_lock);
@@ -2809,6 +2819,8 @@ static void apply_prot_present(struct address_space *as, u64 va, u64 len,
                     }
                     if ((prot & PROT_EXEC) == 0) {
                         ne |= nx;
+                    } else if ((e & PTE_MMIO) == 0 && frame != zero_frame) {
+                        pmm_mark_exec(frame, 0);
                     }
                 }
                 pt[pt_i(page_va)] = ne;
@@ -3124,7 +3136,7 @@ u64 as_force_page_h(u64 handle, u64 uva) {
             return 0;
         }
         frame_refs[(u32)(frame / PAGE_SIZE)] = 1;
-        pt[pt_i(uva)] = frame | leaf_perms(vma);
+        pt[pt_i(uva)] = frame | leaf_perms_for_frame(vma, frame);
         return frame;
     }
 }
@@ -3192,7 +3204,7 @@ int as_map_preload(u64 handle, u64 va, u64 memsz, u32 prot, u64 src_kva, u64 fil
             }
         }
         frame_refs[(u32)(frame / PAGE_SIZE)] = 1;
-        pt[pt_i(page_va)] = frame | leaf_perms(vma);
+        pt[pt_i(page_va)] = frame | leaf_perms_for_frame(vma, frame);
         off = off + PAGE_SIZE;
     }
     return 1;

@@ -70,6 +70,7 @@ enum {
  * 64 KiB state + 64 KiB node tables dynamically from already-online RAM. */
 static u8 frame_state[MAX_FRAMES];
 static u8 frame_node_base[MAX_FRAMES];
+static u8 frame_exec_bmp[MAX_FRAMES / 8];
 static u8 *sec_state[MAX_SECTIONS];
 static u8 *sec_node[MAX_SECTIONS];
 static u64 sec_meta_phys[MAX_SECTIONS];
@@ -497,13 +498,110 @@ static u64 pmm_alloc_pages_unlocked(u32 order) {
     return pmm_alloc_pages_node_unlocked(order, current_preferred_node());
 }
 
+/* Mark physical frames that have been mapped executable in user space.
+ * When a previously-executable frame is later reallocated (for example as a
+ * kernel stack or slab page), QEMU TCG may still hold translated blocks on
+ * portions of the frame; overwriting that 4 KiB page once invalidates all
+ * stale translations without paying any cost on non-executable frames. */
+void pmm_mark_exec(u64 paddr, u32 order) {
+    u64 flags;
+    u32 pfn;
+    u32 count;
+    u32 i;
+    if (order > MAX_ORDER || paddr >= MAX_PHYS) {
+        return;
+    }
+    pfn = (u32)(paddr / PAGE_SIZE);
+    if (pfn >= MAX_FRAMES) {
+        return;
+    }
+    count = (u32)1 << order;
+    if (pfn + count > MAX_FRAMES) {
+        count = MAX_FRAMES - pfn;
+    }
+    flags = cpu_irq_save();
+    spin_lock(&pmm_lock);
+    for (i = 0; i < count; i++) {
+        u32 f = pfn + i;
+        frame_exec_bmp[f >> 3] |= (u8)(1u << (f & 7));
+    }
+    spin_unlock(&pmm_lock);
+    cpu_irq_restore(flags);
+}
+
+static u32 pmm_has_exec_range_locked(u64 pa, u32 order) {
+    u32 pfn;
+    u32 count;
+    u32 i;
+    if (pa == 0 || order > MAX_ORDER) {
+        return 0;
+    }
+    pfn = (u32)(pa / PAGE_SIZE);
+    if (pfn >= MAX_FRAMES) {
+        return 0;
+    }
+    count = (u32)1 << order;
+    if (pfn + count > MAX_FRAMES) {
+        count = MAX_FRAMES - pfn;
+    }
+    for (i = 0; i < count; i++) {
+        u32 f = pfn + i;
+        if ((frame_exec_bmp[f >> 3] & (u8)(1u << (f & 7))) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void pmm_discard_exec_pages(u64 pa, u32 order) {
+    u32 pfn;
+    u32 count;
+    u32 i;
+    if (pa == 0 || order > MAX_ORDER) {
+        return;
+    }
+    pfn = (u32)(pa / PAGE_SIZE);
+    if (pfn >= MAX_FRAMES) {
+        return;
+    }
+    count = (u32)1 << order;
+    if (pfn + count > MAX_FRAMES) {
+        count = MAX_FRAMES - pfn;
+    }
+    for (i = 0; i < count; i++) {
+        u32 f = pfn + i;
+        u8 mask = (u8)(1u << (f & 7));
+        u32 dirty = 0;
+        u64 flags = cpu_irq_save();
+        spin_lock(&pmm_lock);
+        if ((frame_exec_bmp[f >> 3] & mask) != 0) {
+            frame_exec_bmp[f >> 3] &= (u8)~mask;
+            dirty = 1;
+        }
+        spin_unlock(&pmm_lock);
+        cpu_irq_restore(flags);
+        if (dirty != 0) {
+            volatile u64 *p = (volatile u64 *)phys32(pa + ((u64)i * PAGE_SIZE));
+            u32 n;
+            for (n = 0; n < PAGE_SIZE / 8; n++) {
+                p[n] = 0;
+            }
+        }
+    }
+}
+
 u64 pmm_alloc_pages_node(u32 order, u32 node) {
     u64 flags = cpu_irq_save();
     u64 result;
+    u32 had_exec;
     spin_lock(&pmm_lock);
     result = pmm_alloc_pages_node_unlocked(order, node);
+    had_exec = pmm_has_exec_range_locked(result, order);
     spin_unlock(&pmm_lock);
     cpu_irq_restore(flags);
+    if (had_exec != 0) {
+        pmm_discard_exec_pages(result, order);
+    }
     return result;
 }
 
@@ -514,10 +612,15 @@ u64 pmm_alloc_page_node(u32 node) {
 u64 pmm_alloc_pages(u32 order) {
     u64 flags = cpu_irq_save();
     u64 result;
+    u32 had_exec;
     spin_lock(&pmm_lock);
     result = pmm_alloc_pages_unlocked(order);
+    had_exec = pmm_has_exec_range_locked(result, order);
     spin_unlock(&pmm_lock);
     cpu_irq_restore(flags);
+    if (had_exec != 0) {
+        pmm_discard_exec_pages(result, order);
+    }
     return result;
 }
 
