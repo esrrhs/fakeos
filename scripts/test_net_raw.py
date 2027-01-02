@@ -5,7 +5,7 @@ The guest probe maps the driver frame pool into user space, builds a UDP
 frame directly in a TX pool slot, kicks, and verifies the SAME physical
 slot comes back on the RX ring (zero-copy turnaround) while the protocol
 stack also delivers the datagram to a bound socket (dual path)."""
-import argparse,json,re,subprocess,tempfile
+import argparse,json,tempfile
 from pathlib import Path
 from test_qemu import VM
 
